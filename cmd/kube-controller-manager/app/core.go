@@ -593,7 +593,7 @@ func newServiceAccountController(ctx context.Context, controllerContext Controll
 	}
 
 	return newControllerLoop(func(ctx context.Context) {
-		sac.Run(ctx, 1)
+		sac.Run(ctx, int(controllerContext.ComponentConfig.SAController.ConcurrentSASyncs))
 	}, controllerName), nil
 }
 

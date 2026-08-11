@@ -35,6 +35,7 @@ func (o *SAControllerOptions) AddFlags(fs *pflag.FlagSet) {
 
 	fs.StringVar(&o.ServiceAccountKeyFile, "service-account-private-key-file", o.ServiceAccountKeyFile, "Enables legacy secret-based tokens when set. Filename containing a PEM-encoded private RSA or ECDSA key used to sign service account tokens.")
 	fs.Int32Var(&o.ConcurrentSATokenSyncs, "concurrent-serviceaccount-token-syncs", o.ConcurrentSATokenSyncs, "The number of service account token objects that are allowed to sync concurrently. Larger number = more responsive token generation, but more CPU (and network) load")
+	fs.Int32Var(&o.ConcurrentSASyncs, "concurrent-serviceaccount-syncs", o.ConcurrentSASyncs, "The number of ServiceAccount objects that are allowed to sync concurrently (ensuring the default ServiceAccount in each namespace). Larger number = faster default-SA provisioning under a burst of new namespaces, but more CPU (and network) load")
 	fs.StringVar(&o.RootCAFile, "root-ca-file", o.RootCAFile, "If set, this root certificate authority will be included in service account's token secret. This must be a valid PEM-encoded CA bundle.")
 }
 
@@ -46,6 +47,7 @@ func (o *SAControllerOptions) ApplyTo(cfg *serviceaccountconfig.SAControllerConf
 
 	cfg.ServiceAccountKeyFile = o.ServiceAccountKeyFile
 	cfg.ConcurrentSATokenSyncs = o.ConcurrentSATokenSyncs
+	cfg.ConcurrentSASyncs = o.ConcurrentSASyncs
 	cfg.RootCAFile = o.RootCAFile
 
 	return nil

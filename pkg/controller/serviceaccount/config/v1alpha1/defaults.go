@@ -36,6 +36,9 @@ func RecommendedDefaultSAControllerConfiguration(obj *kubectrlmgrconfigv1alpha1.
 	if obj.ConcurrentSATokenSyncs == 0 {
 		obj.ConcurrentSATokenSyncs = 5
 	}
+	if obj.ConcurrentSASyncs == 0 {
+		obj.ConcurrentSASyncs = 5
+	}
 }
 
 func RecommendedDefaultLegacySATokenCleanerConfiguration(obj *kubectrlmgrconfigv1alpha1.LegacySATokenCleanerConfiguration) {

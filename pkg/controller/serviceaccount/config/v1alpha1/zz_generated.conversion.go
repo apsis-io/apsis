@@ -104,6 +104,7 @@ func autoConvert_config_LegacySATokenCleanerConfiguration_To_v1alpha1_LegacySATo
 func autoConvert_v1alpha1_SAControllerConfiguration_To_config_SAControllerConfiguration(in *configv1alpha1.SAControllerConfiguration, out *config.SAControllerConfiguration, s conversion.Scope) error {
 	out.ServiceAccountKeyFile = in.ServiceAccountKeyFile
 	out.ConcurrentSATokenSyncs = in.ConcurrentSATokenSyncs
+	out.ConcurrentSASyncs = in.ConcurrentSASyncs
 	out.RootCAFile = in.RootCAFile
 	return nil
 }
@@ -111,6 +112,7 @@ func autoConvert_v1alpha1_SAControllerConfiguration_To_config_SAControllerConfig
 func autoConvert_config_SAControllerConfiguration_To_v1alpha1_SAControllerConfiguration(in *config.SAControllerConfiguration, out *configv1alpha1.SAControllerConfiguration, s conversion.Scope) error {
 	out.ServiceAccountKeyFile = in.ServiceAccountKeyFile
 	out.ConcurrentSATokenSyncs = in.ConcurrentSATokenSyncs
+	out.ConcurrentSASyncs = in.ConcurrentSASyncs
 	out.RootCAFile = in.RootCAFile
 	return nil
 }

@@ -28,6 +28,11 @@ type SAControllerConfiguration struct {
 	// concurrentSATokenSyncs is the number of service account token syncing operations
 	// that will be done concurrently.
 	ConcurrentSATokenSyncs int32
+	// concurrentSASyncs is the number of ServiceAccount object syncing operations
+	// (ensuring the default ServiceAccount exists in each namespace) done
+	// concurrently. Larger = faster default-SA provisioning under a burst of new
+	// namespaces, but more CPU (and network) load.
+	ConcurrentSASyncs int32
 	// rootCAFile is the root certificate authority will be included in service
 	// account's token secret. This must be a valid PEM-encoded CA bundle.
 	RootCAFile string

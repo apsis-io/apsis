@@ -117,6 +117,7 @@ var args = []string{
 	"--concurrent-replicaset-syncs=10",
 	"--concurrent-resource-quota-syncs=10",
 	"--concurrent-serviceaccount-token-syncs=10",
+	"--concurrent-serviceaccount-syncs=10",
 	"--concurrent_rc_syncs=10",
 	"--concurrent-validating-admission-policy-status-syncs=9",
 	"--configure-cloud-routes=false",
@@ -413,6 +414,7 @@ func TestAddFlags(t *testing.T) {
 			&serviceaccountconfig.SAControllerConfiguration{
 				ServiceAccountKeyFile:  "/service-account-private-key",
 				ConcurrentSATokenSyncs: 10,
+				ConcurrentSASyncs:      10,
 			},
 		},
 		LegacySATokenCleaner: &LegacySATokenCleanerOptions{
@@ -734,6 +736,7 @@ func TestApplyTo(t *testing.T) {
 			SAController: serviceaccountconfig.SAControllerConfiguration{
 				ServiceAccountKeyFile:  "/service-account-private-key",
 				ConcurrentSATokenSyncs: 10,
+				ConcurrentSASyncs:      10,
 			},
 			LegacySATokenCleaner: serviceaccountconfig.LegacySATokenCleanerConfiguration{
 				CleanUpPeriod: metav1.Duration{Duration: 365 * 24 * time.Hour},
@@ -1418,6 +1421,7 @@ func TestValidateControllersOptions(t *testing.T) {
 				&serviceaccountconfig.SAControllerConfiguration{
 					ServiceAccountKeyFile:  "/service-account-private-key",
 					ConcurrentSATokenSyncs: 10,
+					ConcurrentSASyncs:      10,
 				},
 			},
 		},
