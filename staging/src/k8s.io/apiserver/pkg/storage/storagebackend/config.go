@@ -93,6 +93,18 @@ type Config struct {
 	// StorageObjectCountTracker is used to keep track of the total
 	// number of objects in the storage per resource.
 	StorageObjectCountTracker flowcontrolrequest.StorageObjectCountTracker
+
+	// SQLiteDB, when non-nil, tells storagebackend/factory.Create to build a
+	// sqlstore-backed storage.Interface (registered via factory.CreateSQLite)
+	// instead of dispatching on Type/Transport as usual. Copied along with
+	// the rest of Config wherever it's derived (EtcdOptions.ApplyTo,
+	// StorageFactory.NewConfig, ForResource, ...), so setting it once on the
+	// root config used to build a server reaches every derived storage
+	// construction call site uniformly — including the handful of internal
+	// allocators/reconcilers (endpoint leases, service IP/port allocators)
+	// that build storage.Interface directly from a StorageFactory rather
+	// than through a generic.RESTOptionsGetter.
+	SQLiteDB any
 }
 
 // ConfigForResource is a Config specialized to a particular `schema.GroupResource`

@@ -29,8 +29,19 @@ import (
 // DestroyFunc is to destroy any resources used by the storage returned in Create() together.
 type DestroyFunc func()
 
+// CreateSQLite, when non-nil, is consulted by Create before its usual
+// Type-based dispatch whenever c.SQLiteDB is set. Not called directly by
+// this package at import time — registered by whoever links in a sqlstore
+// implementation (see storage-sql/sqlstore), so this package itself never
+// needs to import it (avoiding an import cycle: sqlstore already depends on
+// this package for the DestroyFunc type).
+var CreateSQLite func(c storagebackend.ConfigForResource, newFunc, newListFunc func() runtime.Object, resourcePrefix string) (storage.Interface, DestroyFunc, error)
+
 // Create creates a storage backend based on given config.
 func Create(c storagebackend.ConfigForResource, newFunc, newListFunc func() runtime.Object, resourcePrefix string) (storage.Interface, DestroyFunc, error) {
+	if c.SQLiteDB != nil && CreateSQLite != nil {
+		return CreateSQLite(c, newFunc, newListFunc, resourcePrefix)
+	}
 	switch c.Type {
 	case storagebackend.StorageTypeETCD2:
 		return nil, nil, fmt.Errorf("%s is no longer a supported storage backend", c.Type)

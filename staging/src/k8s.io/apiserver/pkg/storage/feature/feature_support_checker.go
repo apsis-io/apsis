@@ -64,6 +64,21 @@ type FeatureSupportChecker interface {
 	// unimplemented. See the Feature constants for per-feature recheck behavior
 	// (e.g. storage.RangeStream).
 	MarkUnsupported(feature storage.Feature)
+	// MarkSupported records that feature is supported without going through
+	// CheckClient's etcd-specific version probing. Added for storage.Interface
+	// implementations that aren't etcd (see storage-sql/sqlstore): their own
+	// RequestWatchProgress method is a trivial, always-successful no-op (there's
+	// no separate gRPC progress-notification stream to probe the version of, so
+	// there's nothing to actually verify), but CheckClient's every path assumes
+	// the concrete etcd client.v3 status API, so Supports(storage.RequestWatchProgress)
+	// would otherwise stay permanently false for such a backend — and
+	// pkg/storage/cacher.Cacher.Watch rejects any watch-list request
+	// (SendInitialEvents+NotOlderThan) outright once it sees that, which
+	// starves it (client-go retries this exact request shape indefinitely
+	// rather than actually falling back to a plain LIST, despite the
+	// Cacher's own comment saying it should). Call this once at startup
+	// instead of implementing a fake etcd client just to satisfy CheckClient.
+	MarkSupported(feature storage.Feature)
 }
 
 type defaultFeatureSupportChecker struct {
@@ -125,6 +140,17 @@ func (f *defaultFeatureSupportChecker) MarkUnsupported(feature storage.Feature) 
 		f.lock.Lock()
 		defer f.lock.Unlock()
 		f.rangeStreamUnsupportedAt = f.clock.Now()
+	default:
+		runtime.HandleError(fmt.Errorf("feature %q is not implemented in DefaultFeatureSupportChecker", feature))
+	}
+}
+
+func (f *defaultFeatureSupportChecker) MarkSupported(feature storage.Feature) {
+	switch feature {
+	case storage.RequestWatchProgress:
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		f.progressNotifySupported = ptr.To(true)
 	default:
 		runtime.HandleError(fmt.Errorf("feature %q is not implemented in DefaultFeatureSupportChecker", feature))
 	}

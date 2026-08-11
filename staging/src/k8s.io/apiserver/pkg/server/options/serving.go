@@ -18,12 +18,16 @@ package options
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
+	"os/signal"
 	"path"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/pflag"
 	"k8s.io/klog/v2"
@@ -415,12 +419,81 @@ func (s *SecureServingOptions) MaybeDefaultWithSelfSignedCerts(publicAddress str
 	return nil
 }
 
+// bindRetryTimeout bounds how long CreateListener keeps retrying a bind that
+// fails with a transient error before giving up; 0 disables retrying
+// (upstream behavior). Vars, not consts, so tests can shrink them.
+//
+// Deliberate local patch (same spirit as storagebackend.Config.SQLiteDB): on a
+// static-pod control plane, a restarted component races its predecessor's
+// socket teardown — the successor starts while the old process is still
+// draining, fails the bind with EADDRINUSE, exits, and crash-loops under the
+// pod-restart backoff until the port frees (observed live: kube-apiserver,
+// kube-scheduler and kube-controller-manager each crash-looping 7x per
+// redeploy on their secure ports, an availability blip every cycle). The same
+// class hits EADDRNOTAVAIL when binding a specific interface IP that hasn't
+// been configured yet at early boot. Retrying in-process, bounded, absorbs
+// those windows and recovers within one poll interval, while a port held by
+// something that never exits still fails loudly. SO_REUSEADDR can't help (the
+// predecessor still holds a live socket, it's not TIME_WAIT) and SO_REUSEPORT
+// (--permit-port-sharing) would silently split traffic with a stale process
+// instead of failing.
+//
+// The 45s bound is deliberately below liveness/startup-probe kill deadlines
+// (the health port only opens after this returns, so a probe can't see a
+// process that is still stuck here — observed as tight as ~60s in this
+// fleet): better to exit, land in restart backoff, and retry with a fresh
+// window than to be probe-killed mid-Setup, which would just relocate the
+// crash-loop. The retry is also signal-interruptible — a SIGTERM/SIGINT
+// during the window aborts the wait immediately rather than deafly sleeping
+// through the pod's termination grace period.
+var (
+	bindRetryTimeout  = 45 * time.Second
+	bindRetryInterval = 250 * time.Millisecond
+)
+
+// retryableBindError reports whether a bind failure is worth retrying: the
+// predecessor-still-draining case (EADDRINUSE) and the interface-IP-not-up-yet
+// case (EADDRNOTAVAIL). Anything else (permissions, invalid address, ...) is
+// permanent and fails immediately.
+func retryableBindError(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
 func CreateListener(network, addr string, config net.ListenConfig) (net.Listener, int, error) {
+	// No caller threads a context here (upstream used context.TODO), so scope
+	// signal awareness to the retry window locally: this coexists with the
+	// process's own SetupSignalContext handler (multiple signal.Notify
+	// registrations all fire) and is unregistered again on return.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return createListener(ctx, network, addr, config)
+}
+
+// createListener is CreateListener with the retry-interrupting context
+// explicit, so tests can cancel it deterministically.
+func createListener(ctx context.Context, network, addr string, config net.ListenConfig) (net.Listener, int, error) {
 	if len(network) == 0 {
 		network = "tcp"
 	}
 
-	ln, err := config.Listen(context.TODO(), network, addr)
+	ln, err := config.Listen(ctx, network, addr)
+	if err != nil && retryableBindError(err) && bindRetryTimeout > 0 {
+		klog.Warningf("failed to listen on %s (%v) — likely a restarting predecessor still draining or an interface not up yet; retrying for up to %v", addr, err, bindRetryTimeout)
+		start := time.Now()
+	retry:
+		for err != nil && retryableBindError(err) && time.Since(start) < bindRetryTimeout {
+			select {
+			case <-ctx.Done():
+				klog.Warningf("bind retry on %s interrupted: %v", addr, ctx.Err())
+				break retry
+			case <-time.After(bindRetryInterval):
+			}
+			ln, err = config.Listen(ctx, network, addr)
+		}
+		if err == nil {
+			klog.Infof("bound %s after waiting %v for it to free", addr, time.Since(start).Round(time.Millisecond))
+		}
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to listen on %v: %v", addr, err)
 	}
