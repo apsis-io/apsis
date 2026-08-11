@@ -1,0 +1,184 @@
+# Patroni configuration for the apsis self-hosted Postgres HA cluster — pgstore's HA
+# backend (design §4). This file holds the CLUSTER-WIDE, correctness-bearing settings,
+# identical on all 3 nodes. Per-NODE identity (name, listen/connect addresses, Raft
+# peers, credentials) is supplied by PATRONI_* environment variables in each node's
+# static-pod manifest, which Patroni merges OVER this file — so this image is the same
+# on every node and the manifests carry only the deltas.
+#
+# DCS is Patroni's BUILT-IN Raft (pysyncobj) — no external etcd/consul (design §4): we
+# are replacing etcd, so the control plane's own storage cannot depend on it.
+
+scope: kube-pg            # cluster name — same on all nodes (node name comes from PATRONI_NAME)
+
+bootstrap:
+  # Written to the DCS once, at cluster init; the running cluster is then reconfigured
+  # from the DCS, so these are the authoritative cluster-wide values (not just initial).
+  dcs:
+    # DCS timing headroom (task #26): ttl must exceed loop_wait + 2*retry_timeout or a
+    # single IO stall under load demotes the leader (ttl=30 == 10+2*10 = ZERO headroom
+    # caused live leader-flapping during the cutover). 60 >= 10+2*20 = 50 gives 10s slack.
+    # Applied live via patronictl edit-config; these bootstrap defaults match so a fresh
+    # re-bootstrap inherits the headroom.
+    ttl: 60
+    loop_wait: 10
+    retry_timeout: 20
+    # A standby must be within this many bytes of the leader to be a failover
+    # candidate — an upper bound on what any promotion could lose. With
+    # synchronous_mode on, only fully-synced standbys are eligible regardless.
+    maximum_lag_on_failover: 1048576
+
+    # CORRECTNESS, not merely durability (design §3): an async failover can lose
+    # already-acked commits; our revision counter (max(revision)+1) would then hand
+    # already-used revisions to DIFFERENT data → a split revision space that breaks
+    # watch/list resumption. synchronous_mode makes Patroni promote only a standby that
+    # held the synced commits, so revisions never regress across a failover.
+    synchronous_mode: true
+    # strict=false: if EVERY sync standby is down, the primary keeps taking writes
+    # (durability degrades to local) rather than stalling. Set true to trade
+    # availability for the never-lose-an-acked-commit guarantee (design §5).
+    synchronous_mode_strict: false
+
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        # Logical decoding is pgstore's watch mechanism (design §2d / P1): the apiserver
+        # tails one logical replication slot. Requires wal_level=logical.
+        wal_level: logical
+        hot_standby: "on"
+        wal_log_hints: "on"          # required by pg_rewind
+        max_connections: 200
+        max_worker_processes: 16
+        max_wal_senders: 10
+        max_replication_slots: 10
+        max_prepared_transactions: 0
+
+        # Sync-rep mode (design §7.1): remote_write acks once the WAL record is written
+        # (not fsynced/applied) on a synchronous standby — enough for durability AND the
+        # revision-across-failover guarantee (the WAL is on ≥1 other node), and cheaper
+        # than remote_apply. Replica-read consistency is handled by revision-gating
+        # (§2e), so we don't pay remote_apply on every write.
+        synchronous_commit: remote_write
+
+        # On-NVMe gentleness (same rationale as the single-node kube-postgres): the kube
+        # dataset (~tens of MB) fits in shared_buffers so reads never hit disk; WAL is
+        # batched+compressed and checkpoints spread.
+        shared_buffers: 256MB
+        effective_cache_size: 768MB
+        wal_compression: "on"
+        checkpoint_completion_target: 0.9
+        # Bound the WAL a stuck/absent logical-slot consumer can pin (design §2d).
+        max_slot_wal_keep_size: 2GB
+        password_encryption: scram-sha-256
+
+        # NATIVE SLOT SYNCHRONIZATION (PG17+). PostgreSQL's own slotsync worker maintains
+        # the logical slot on each standby, and — the part that matters — it VALIDATES the
+        # synchronized position against the standby's timeline. Patroni's permanent-slot
+        # copy does not: it preserves a slot's position across a promotion without checking
+        # that the position is still readable on the new timeline. That is not theoretical.
+        # engix99 (2026-07-25) ended up with pgstore_events_slot pinned at 0/6A5BF978 on
+        # timeline 16 after a fork at 0/6B0000A0, on a node with no 00000011…006A segment;
+        # the walsender fell back to the timeline-16 copy, hit its last valid record at
+        # 0/6A6019F8 and errored. Every START_REPLICATION against that slot fails the same
+        # way, permanently — recreating the slot is the only way out, and watch is dead
+        # until someone does. Turning this on is what stops that recurring on the next
+        # promotion.
+        #
+        # Patroni excludes failover slots from its own copy (slots.py filters NOT failover),
+        # so the two mechanisms hand off cleanly rather than fighting; Patroni adds dbname
+        # to primary_conninfo on v17+, which the slotsync worker requires. Inert on a
+        # primary — it is the standbys that run the worker.
+        #
+        # What Patroni will NOT do is make the slot itself failover-capable: 4.1.3 passes
+        # only (name, plugin) to pg_create_logical_replication_slot and issues no
+        # ALTER_REPLICATION_SLOT anywhere, and a `failover: true` key under `slots:` below
+        # is not a setting it recognises. pgstore does it, on its own replication
+        # connection, gated on this parameter being on (pgstore/logrepl.go:
+        # enableSlotFailover). So this line is load-bearing in both directions: without it
+        # pgstore deliberately leaves the slot alone.
+        sync_replication_slots: "on"
+
+        # GAP-FREE WATCH ACROSS FAILOVER (design §2d, PG17+). The pgstore logical slot
+        # is already SYNCED to standbys by Patroni's own permanent-slot copy (proven live
+        # across two failovers). synchronized_standby_slots adds the missing half: it
+        # makes the primary's logical WAL SENDER hold decoded changes until the listed
+        # standby physical slots have received the WAL — so the watch consumer can never
+        # see an event whose commit isn't yet on the synchronous standby, closing the
+        # last window where a hard primary loss could lose an event the watcher already
+        # saw (without it, logical decoding can outrun the sync standby). It is NOT set
+        # as a static parameter here: the correct value is the CURRENT sync standby's
+        # physical slot, which moves with the primary and must NEVER name a disconnected
+        # slot — a listed-but-inactive slot stalls the logical sender = the exact watch
+        # freeze we fixed in a3c016e1. patroni-syncslots.sh reconciles it dynamically on
+        # the primary (active sync-standby slot only); hot_standby_feedback is
+        # auto-enabled by Patroni for the copied slot.
+
+    # A PERMANENT logical replication slot for pgstore's watch (design §2d). Declared
+    # here so Patroni creates it and — the failover-safety mechanism — keeps it SYNCED
+    # to every replica (Patroni's permanent-slot copy: it advances the replicas' copy of
+    # the slot and requires hot_standby_feedback, which it enables automatically). So
+    # after a promotion the new primary's copy of the slot has the events the old primary
+    # streamed → gap-free watch (validate with the P2 failover test). pgstore consumes it
+    # with its own publication (pgstore_events_pub). NOTE: with a Patroni-managed
+    # permanent slot, pgstore must USE this slot instead of creating + dropping its own —
+    # a small P2 pgstore change (see README).
+    #
+    # Still declared here with sync_replication_slots on, and deliberately: Patroni creates
+    # the slot early (before any apiserver connects) and keeps it declared cluster-wide,
+    # then pgstore upgrades it to a failover slot on first watch and PostgreSQL takes over
+    # synchronizing it. Patroni stops copying it at that point of its own accord — it
+    # filters failover slots out of its view — and its create is guarded by a NOT EXISTS,
+    # so nothing here fights anything. Do NOT add `failover: true` under this slot: Patroni
+    # 4.1.3 has no such option and would silently ignore it, which reads like the problem
+    # is handled when it is not.
+    slots:
+      pgstore_events_slot:
+        type: logical
+        database: kube
+        plugin: pgoutput
+
+    initdb:
+      - encoding: UTF8
+      - data-checksums
+      # C collation baseline — pgstore's key columns are COLLATE "C" (byte order, the
+      # SQLite BINARY equivalent); a locale default silently breaks prefix-range lists.
+      - locale: C
+
+  # Runs ONCE on the freshly-bootstrapped primary: create the `kube` database pgstore
+  # opens. The `kube` superuser role itself is created by Patroni (from
+  # authentication.superuser); only the DATABASE needs adding.
+  post_init: /usr/local/bin/patroni-post-init.sh
+
+  # pg_hba for the cluster. Local/loopback is trust (a co-located apiserver on the unix
+  # socket); cross-node replication + the apiserver's TCP connection use scram over the
+  # private control-plane network. Tighten the CIDRs to your actual control-plane subnet
+  # in the manifest/overlay — 0.0.0.0/0 here is a placeholder the deploy narrows.
+  pg_hba:
+    - local all all trust
+    - host all all 127.0.0.1/32 trust
+    - host all all ::1/128 trust
+    - host replication replicator 0.0.0.0/0 scram-sha-256
+    - host all kube 0.0.0.0/0 scram-sha-256
+
+postgresql:
+  data_dir: /var/lib/postgresql/data/pgdata     # a subdir of the mount (Patroni owns it)
+  bin_dir: /usr/lib/postgresql/18/bin
+  pgpass: /tmp/pgpass
+  # Replica bootstrap via pg_basebackup with an IMMEDIATE checkpoint. pg_basebackup's
+  # default is a SPREAD checkpoint, which our checkpoint_completion_target=0.9 stretches
+  # to ~90s+ on the initial clone — checkpoint=fast makes replica creation prompt.
+  create_replica_methods:
+    - basebackup
+  basebackup:
+    - checkpoint: fast
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+  # authentication.replication.* and authentication.superuser.* come from the
+  # PATRONI_REPLICATION_* / PATRONI_SUPERUSER_* environment variables per node.
+
+# No hardware watchdog device in a container.
+watchdog:
+  mode: off
+
+tags:
+  failover_priority: 1

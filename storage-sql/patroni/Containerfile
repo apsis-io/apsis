@@ -1,0 +1,36 @@
+# apsis Patroni image — the HA Postgres node for pgstore's HA backend (design §4).
+#
+# One image, run as 3 static pods by perigeos (design §7.5), forming a single
+# Patroni cluster: 1 primary + 2 standbys (≥1 synchronous). Patroni owns the whole
+# Postgres lifecycle (initdb, start/stop, replication, pg_rewind, failover) and uses
+# its BUILT-IN Raft DCS (pysyncobj) — no external etcd/consul, because we are
+# *replacing* etcd and the control plane's storage must not depend on it.
+#
+# Built on the same postgres:18 base as the single-node kube-postgres pod, so the PG
+# binaries, initdb, gosu, and client tools are identical; we add Patroni + the Raft
+# extra + a driver on top and hand PG's lifecycle to Patroni.
+FROM postgres:18
+
+# Patroni, its Raft DCS backend (pysyncobj), and the psycopg2 driver — from the pgdg
+# apt repo the postgres image already trusts (NOT pip/PyPI: builds here are offline for
+# PyPI, and distro-packaged Patroni is what the PG maintainers ship). This pulls the
+# `patroni` binary onto PATH and its python3 dependencies.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends patroni python3-pysyncobj python3-psycopg2; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY patroni.yml /etc/patroni/patroni.yml
+COPY patroni-entrypoint.sh /usr/local/bin/patroni-entrypoint.sh
+COPY patroni-post-init.sh /usr/local/bin/patroni-post-init.sh
+COPY patroni-syncslots.sh /usr/local/bin/patroni-syncslots.sh
+COPY patroni-pmguard.sh /usr/local/bin/patroni-pmguard.sh
+RUN chmod 0755 /usr/local/bin/patroni-entrypoint.sh /usr/local/bin/patroni-post-init.sh \
+    /usr/local/bin/patroni-syncslots.sh /usr/local/bin/patroni-pmguard.sh
+
+# 5432 Postgres (TCP, for libpq multi-host primary discovery from the apiserver and
+# for streaming replication between nodes), 8008 Patroni REST API (health/switchover),
+# 2222 Raft peer port. hostNetwork in the static pod, so EXPOSE is documentation.
+EXPOSE 5432 8008 2222
+
+ENTRYPOINT ["/usr/local/bin/patroni-entrypoint.sh"]
