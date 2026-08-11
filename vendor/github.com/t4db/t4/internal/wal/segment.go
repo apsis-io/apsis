@@ -1,0 +1,260 @@
+package wal
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Segment file format:
+//
+//	[4:  magic    "T4\x01\n"]
+//	[8:  term     uint64 BE]
+//	[8:  firstRev int64  BE]      ← first WAL sequence in this segment (legacy name)
+//	[entry frames ... ]
+//
+// The third byte of the magic string is the WAL format version.
+// Readers check the full 4-byte magic; an incompatible format change bumps
+// this byte (e.g. \x02), causing old readers to reject new segments with a
+// clear error rather than silently misinterpreting them.
+//
+// Version history:
+//
+//	1 (\x01) — original format; CRC32C-framed entries, big-endian fixed fields.
+//	2 (\x02) — entry payload includes a WAL sequence ID separate from revision
+//	            and etcd-style per-key version.
+const (
+	// WALFormatVersion is the format version encoded in the magic byte of every
+	// segment file. Increment this constant (and update segMagic) when making
+	// an incompatible change to the segment or entry wire format.
+	WALFormatVersion = 2
+
+	segMagicPrefix = "T4"
+	segMagicSuffix = '\n'
+	segMagic       = "T4\x02\n"
+	segHeaderLen   = 20
+)
+
+// SegmentWriter appends entries to a local WAL segment file.
+type SegmentWriter struct {
+	f          *os.File
+	path       string
+	term       uint64
+	firstRev   int64
+	size       int64
+	entryCount int
+	sealed     bool // true once Seal() has been called successfully
+}
+
+// OpenSegmentWriter creates (or truncates) a new segment file and writes the header.
+func OpenSegmentWriter(dir string, term uint64, firstRev int64) (*SegmentWriter, error) {
+	name := SegmentName(term, firstRev)
+	path := filepath.Join(dir, name)
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("wal: create segment %q: %w", path, err)
+	}
+	sw := &SegmentWriter{f: f, path: path, term: term, firstRev: firstRev}
+	if err := sw.writeHeader(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return nil, err
+	}
+	return sw, nil
+}
+
+func (sw *SegmentWriter) writeHeader() error {
+	hdr := make([]byte, segHeaderLen)
+	copy(hdr[0:4], segMagic)
+	binary.BigEndian.PutUint64(hdr[4:12], sw.term)
+	binary.BigEndian.PutUint64(hdr[12:20], uint64(sw.firstRev))
+	if _, err := sw.f.Write(hdr); err != nil {
+		return fmt.Errorf("wal: write segment header: %w", err)
+	}
+	sw.size = segHeaderLen
+	return nil
+}
+
+// Append writes e to the segment and fsyncs.
+func (sw *SegmentWriter) Append(e *Entry) error {
+	var buf bytes.Buffer
+	if err := AppendEntry(&buf, e); err != nil {
+		return err
+	}
+	b := buf.Bytes()
+	if _, err := sw.f.Write(b); err != nil {
+		return fmt.Errorf("wal: write entry rev=%d: %w", e.Revision, err)
+	}
+	if err := sw.f.Sync(); err != nil {
+		return fmt.Errorf("wal: fsync rev=%d: %w", e.Revision, err)
+	}
+	sw.size += int64(len(b))
+	sw.entryCount++
+	return nil
+}
+
+// AppendNoSync writes e to the segment without fsyncing.
+// The caller must call Sync after writing all entries to ensure durability.
+func (sw *SegmentWriter) AppendNoSync(e *Entry) error {
+	var buf bytes.Buffer
+	if err := AppendEntry(&buf, e); err != nil {
+		return err
+	}
+	b := buf.Bytes()
+	if _, err := sw.f.Write(b); err != nil {
+		return fmt.Errorf("wal: write entry rev=%d: %w", e.Revision, err)
+	}
+	sw.size += int64(len(b))
+	sw.entryCount++
+	return nil
+}
+
+// Sync fsyncs the segment file.
+func (sw *SegmentWriter) Sync() error {
+	return sw.f.Sync()
+}
+
+func (sw *SegmentWriter) rollback(size int64, entryCount int) error {
+	if err := sw.f.Truncate(size); err != nil {
+		return fmt.Errorf("wal: truncate segment rollback: %w", err)
+	}
+	if _, err := sw.f.Seek(size, io.SeekStart); err != nil {
+		return fmt.Errorf("wal: seek segment rollback: %w", err)
+	}
+	if err := sw.f.Sync(); err != nil {
+		return fmt.Errorf("wal: fsync segment rollback: %w", err)
+	}
+	sw.size = size
+	sw.entryCount = entryCount
+	return nil
+}
+
+// Close closes the underlying file without sealing.
+// Call this only when the segment will not be uploaded (e.g. on error).
+func (sw *SegmentWriter) Close() error { return sw.f.Close() }
+
+// Seal closes the file. The segment is now safe to upload.
+// Calling Seal more than once is a no-op.
+func (sw *SegmentWriter) Seal() error {
+	if sw.sealed {
+		return nil
+	}
+	if err := sw.f.Close(); err != nil {
+		return err
+	}
+	sw.sealed = true
+	return nil
+}
+
+// Path returns the local file path.
+func (sw *SegmentWriter) Path() string { return sw.path }
+
+// Size returns the approximate byte size written so far.
+func (sw *SegmentWriter) Size() int64 { return sw.size }
+
+// EntryCount returns the number of entries appended.
+func (sw *SegmentWriter) EntryCount() int { return sw.entryCount }
+
+// Term returns the term this segment belongs to.
+func (sw *SegmentWriter) Term() uint64 { return sw.term }
+
+// FirstRev returns the first WAL sequence in this segment. The name is kept for
+// compatibility with older code and on-disk object naming.
+func (sw *SegmentWriter) FirstRev() int64 { return sw.firstRev }
+
+// SegmentName returns the canonical file name for a segment.
+// Zero-padding ensures lexicographic order == chronological order.
+func SegmentName(term uint64, firstRev int64) string {
+	return fmt.Sprintf("%010d-%020d.wal", term, firstRev)
+}
+
+// ParseSegmentName parses the term and firstRev from a segment file name
+// of the form produced by SegmentName. Returns ok=false for unrecognised names.
+func ParseSegmentName(name string) (term uint64, firstRev int64, ok bool) {
+	name = strings.TrimSuffix(name, ".wal")
+	idx := strings.IndexByte(name, '-')
+	if idx < 0 {
+		return 0, 0, false
+	}
+	t, err1 := strconv.ParseUint(name[:idx], 10, 64)
+	r, err2 := strconv.ParseInt(name[idx+1:], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return t, r, true
+}
+
+// ── SegmentReader ──────────────────────────────────────────────────────────────
+
+// SegmentReader reads WAL entries from a segment.
+type SegmentReader struct {
+	r        io.Reader
+	Term     uint64
+	FirstRev int64
+	version  int
+}
+
+// OpenSegmentFile opens a local file for reading.
+func OpenSegmentFile(path string) (*SegmentReader, func(), error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("wal: open segment %q: %w", path, err)
+	}
+	sr, err := newSegmentReader(f)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return sr, func() { f.Close() }, nil
+}
+
+// NewSegmentReader wraps an arbitrary reader (e.g. bytes downloaded from S3).
+func NewSegmentReader(r io.Reader) (*SegmentReader, error) {
+	return newSegmentReader(r)
+}
+
+func newSegmentReader(r io.Reader) (*SegmentReader, error) {
+	hdr := make([]byte, segHeaderLen)
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return nil, fmt.Errorf("wal: read segment header: %w", err)
+	}
+	if string(hdr[0:2]) != segMagicPrefix || hdr[3] != segMagicSuffix {
+		return nil, fmt.Errorf("wal: bad segment magic %q", hdr[0:4])
+	}
+	version := int(hdr[2])
+	if version < 1 || version > WALFormatVersion {
+		return nil, fmt.Errorf("wal: unsupported segment version %d", version)
+	}
+	return &SegmentReader{
+		r:        r,
+		Term:     binary.BigEndian.Uint64(hdr[4:12]),
+		FirstRev: int64(binary.BigEndian.Uint64(hdr[12:20])),
+		version:  version,
+	}, nil
+}
+
+// Next reads the next entry. Returns nil, io.EOF when the segment is exhausted.
+func (sr *SegmentReader) Next() (*Entry, error) {
+	return ReadEntryVersion(sr.r, sr.version)
+}
+
+// ReadAll reads all valid entries from the segment.
+func (sr *SegmentReader) ReadAll() ([]*Entry, error) {
+	var entries []*Entry
+	for {
+		e, err := sr.Next()
+		if err == io.EOF {
+			return entries, nil
+		}
+		if err != nil {
+			return entries, err
+		}
+		entries = append(entries, e)
+	}
+}
