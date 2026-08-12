@@ -135,14 +135,16 @@ GOWORK=off go build ./... && GOWORK=off go vet ./... || exit 1
 # correctly as part of the main module), so back out to the worktree root.
 cd "$wtdir" || exit 1
 
-# THE VENDORED COPY OF OUR OWN CODE MUST NOT BE ALLOWED TO GO STALE SILENTLY.
-# storage-sql is a local `replace`, not a workspace member, so `go work vendor`
-# copies the packages the root module imports (sqlstore, pgstore, t4store,
-# storecore) into vendor/ as a snapshot. Every build below uses -mod=mod and
-# reads the LIVE tree, so a stale snapshot cannot fail anything here — which is
-# precisely what would make it silent. What it would break is an ad-hoc
-# `go build` at the repo root: that defaults to vendor mode, so it would compile
-# the old snapshot and report success. Fail loudly here instead.
+# STORAGE-SQL IS A WORKSPACE MEMBER, SO IT IS NOT VENDORED — AND THIS GUARD CHECKS THAT IT
+# STAYS THAT WAY. It used to be a local `replace` only, which made `go work vendor` copy
+# sqlstore/pgstore/t4store/storecore into vendor/ as a SNAPSHOT: every build here reads the
+# live tree via -mod=mod, so a stale copy could never fail anything in CI, while an ad-hoc
+# `go build` at the repo root compiled the old snapshot and reported success. Adding
+# ./storage-sql to go.work removed the copy rather than guarding it.
+#
+# The guard is kept because go.work says "generated file, do not edit" — hack/update-vendor.sh
+# will drop that line if anyone runs it, silently restoring the snapshot. If vendor/ ever
+# carries storage-sql again this fails on the first divergence instead of months later.
 vendored="vendor/github.com/apsis-io/apsis/storage-sql"
 if [ -d "$vendored" ]; then
 	stale="$(find "$vendored" -type f -name '*.go' | while read -r f; do

@@ -1,4 +1,12 @@
 // This is a generated file. Do not edit directly.
+//
+// ONE DELIBERATE LOCAL ADDITION: ./storage-sql, below. hack/update-vendor.sh
+// regenerates this file from the staging/ directories and WILL drop that line;
+// re-add it if you ever run it. It is there because storage-sql is a local
+// `replace`, not a workspace member, and `go work vendor` therefore copied
+// sqlstore/pgstore/t4store/storecore into vendor/ as a SNAPSHOT — so a plain
+// `go build` at the repo root compiled a stale copy of the most actively edited
+// code in the tree and reported success. Workspace members are not vendored.
 
 go 1.26.4
 
@@ -6,6 +14,7 @@ godebug default=go1.26
 
 use (
 	.
+	./storage-sql
 	./staging/src/k8s.io/api
 	./staging/src/k8s.io/apiextensions-apiserver
 	./staging/src/k8s.io/apimachinery
