@@ -190,7 +190,8 @@ fi
 # whose committed go.work.sum lags the dep graph), which version.sh's
 # `git status` otherwise misreads as a dirty tree and stamps an intermittent,
 # misleading "+sqlstore-dirty".
-LDFLAGS="all=$(bash -c 'export KUBE_GIT_VERSION="v1.36.0+sqlstore" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
+KUBE_VERSION_TREE="$wtdir" . "$wtdir/ci/kube-version.sh" || exit 1
+LDFLAGS="all=$(bash -c 'export KUBE_GIT_VERSION="'"$KUBE_BASE_VERSION"'+sqlstore" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
 GOWORK=off go build -mod=mod -ldflags="$LDFLAGS" -o "$wtdir/kube-apiserver-sqlite" ./cmd/kube-apiserver-sqlite && GOWORK=off go vet -mod=mod ./cmd/kube-apiserver-sqlite || exit 1
 
 # apoapsis bundles that same sqlstore-backed apiserver (reused as a library

@@ -6,7 +6,7 @@
 #
 # Unlike ci/images.sh this builds NO Go binary and carries no version ldflag: the image
 # is postgres:18 + Patroni + the static config under storage-sql/patroni/, selected at
-# deploy time by the static-pod manifests. Tagged v1.36.0-patroni to sit alongside the
+# deploy time by the static-pod manifests. Tagged <base>-patroni to sit alongside the
 # -sqlstore / -pgstore images.
 set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +19,8 @@ trap cleanup EXIT
 
 git -C "$REPO" worktree add --detach -q "$wtdir" "$commit" || exit 1
 
-tag="kube-postgres-patroni:v1.36.0-patroni"
+KUBE_VERSION_TREE="$wtdir" . "$wtdir/ci/kube-version.sh" || exit 1
+tag="kube-postgres-patroni:$KUBE_BASE_VERSION-patroni"
 ctx="$wtdir/storage-sql/patroni"
 
 podman build -t "$tag" -f "$ctx/Containerfile" "$ctx" || exit 1
@@ -45,7 +46,7 @@ pg="$(podman run --rm --entrypoint /usr/lib/postgresql/18/bin/postgres "$tag" --
 
 artifactdir="$REPO/.git/breeze/artifacts/$commit/images"
 mkdir -p "$artifactdir" || exit 1
-podman save --format oci-archive -o "$artifactdir/kube-postgres-patroni-v1.36.0-patroni.oci.tar" \
+podman save --format oci-archive -o "$artifactdir/kube-postgres-patroni-$KUBE_BASE_VERSION-patroni.oci.tar" \
 	"localhost/$tag" || exit 1
 
 echo "image ok: kube-postgres-patroni ($pat / $pg)"

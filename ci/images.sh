@@ -117,16 +117,17 @@ cd "$wtdir" || exit 1
 # KUBE_GIT_TREE_STATE=clean: the worktree is detached at exactly $commit, so
 # the source is clean by construction; without the pin, build-generated files
 # (go.work.sum updates — see build.sh) intermittently stamp "-dirty".
-LDFLAGS="all=$(bash -c 'export KUBE_GIT_VERSION="v1.36.0+sqlstore" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
+KUBE_VERSION_TREE="$wtdir" . "$wtdir/ci/kube-version.sh" || exit 1
+LDFLAGS="all=$(bash -c 'export KUBE_GIT_VERSION="'"$KUBE_BASE_VERSION"'+sqlstore" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
 # The Postgres-backend apiserver is the SAME cmd built with -tags pg; stamp it with a
 # +pgstore build-metadata suffix (vs +sqlstore) so `kubectl version` on a pg-backed
-# control plane reads Server Version: v1.36.0+pgstore, telling it apart from a SQLite
+# control plane reads Server Version: v<minor>.0+pgstore, telling it apart from a SQLite
 # CP at a glance. Same +metadata (not -prerelease) reasoning as +sqlstore above.
-LDFLAGS_PG="all=$(bash -c 'export KUBE_GIT_VERSION="v1.36.0+pgstore" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
+LDFLAGS_PG="all=$(bash -c 'export KUBE_GIT_VERSION="'"$KUBE_BASE_VERSION"'+pgstore" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
 # t4 image: the SAME cmd built with -tags t4, storing through t4store — t4's NATIVE KV API
 # (not its etcd endpoint), so an embedded MVCC store with no loopback hop. Stamped +t4store
 # so `kubectl version` names the backend, same as +sqlstore/+pgstore.
-LDFLAGS_T4="all=$(bash -c 'export KUBE_GIT_VERSION="v1.36.0+t4store" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
+LDFLAGS_T4="all=$(bash -c 'export KUBE_GIT_VERSION="'"$KUBE_BASE_VERSION"'+t4store" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')" || exit 1
 
 imgdir="$wtdir/images"
 mkdir -p "$imgdir" || exit 1
@@ -347,12 +348,12 @@ build_image() {
 	versionargs="${3:-}"
 	# Build-metadata suffix: "+$meta" in the reported version (semver build metadata),
 	# "-$meta" in the image tag ("+" isn't a legal OCI tag char). Defaults to sqlstore;
-	# the Postgres apiserver passes "pgstore" so its version reads v1.36.0+pgstore and
-	# its tag v1.36.0-pgstore.
+	# the Postgres apiserver passes "pgstore" so its version reads <base>+pgstore and
+	# its tag <base>-pgstore.
 	meta="${4:-sqlstore}"
 
 	for arch in $ARCHES; do
-		tag="v1.36.0-$meta"
+		tag="$KUBE_BASE_VERSION-$meta"
 		# amd64 keeps the UNSUFFIXED tag and filename it has always had. Peers ingest these
 		# by exact name; renaming them to add "-amd64" would break tooling outside this repo
 		# for no benefit. arm64 is additive.
@@ -382,7 +383,7 @@ EOF
 			got="$(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
 				podman run --rm "localhost/$binname:$tag" $versionargs --version 2>&1)" || exit 1
 			case "$got" in
-			*v1.36.0+$meta*) : ;;
+			*"$KUBE_BASE_VERSION+$meta"*) : ;;
 			*)
 				echo "FAIL: $binname image reports unexpected version: $got" >&2
 				exit 1
@@ -409,7 +410,7 @@ EOF
 		fi
 
 		cp "$imgdir/$arch/$binname" "$artifactdir/images/$binname$suffix" || exit 1
-		podman save --format oci-archive -o "$artifactdir/images/$binname-v1.36.0+$meta$suffix.oci.tar" \
+		podman save --format oci-archive -o "$artifactdir/images/$binname-$KUBE_BASE_VERSION+$meta$suffix.oci.tar" \
 			"localhost/$binname:$tag" || exit 1
 		echo "image ok: $binname ($arch) $got"
 	done
