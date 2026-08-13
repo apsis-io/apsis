@@ -166,6 +166,14 @@ func pingWithRetry(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // Close stops the maintenance loop (if running) and closes the connection pool.
+// Ping reports whether the datastore can actually be reached. It backs the apiserver's
+// storage readiness probe: without it /readyz can only say "this process is alive", which
+// on 2026-08-13 returned 200 for four minutes while PostgreSQL refused every query with
+// 57P03 during a shutdown that could not complete.
+func (d *DB) Ping(ctx context.Context) error {
+	return d.pool.Ping(ctx)
+}
+
 func (d *DB) Close() error {
 	if d.maintenanceStop != nil {
 		close(d.maintenanceStop)

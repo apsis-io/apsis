@@ -110,6 +110,15 @@ type DB struct {
 // Close stops the background loops (maintenance, durability tracker), flushes
 // and stops the embedded replica (if any) — so a graceful shutdown loses
 // nothing — and closes both of DB's connection pools.
+// Ping reports whether the datastore can actually be reached — the READ pool, since that is
+// what a serving apiserver depends on and what a lost file or a corrupt page breaks first.
+// It backs the storage readiness probe; without one, /readyz can only say "this process is
+// alive", which is what let a four-minute datastore outage report 200 throughout on
+// 2026-08-13 (that was pgstore, but the seam was missing for both).
+func (d *DB) Ping(ctx context.Context) error {
+	return d.read.PingContext(ctx)
+}
+
 func (d *DB) Close() error {
 	if d.maintenanceStop != nil {
 		close(d.maintenanceStop)

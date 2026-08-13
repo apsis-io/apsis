@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -67,6 +68,20 @@ func t4ConfigureBackend(ctx context.Context, dataDir, archiveDir string, archive
 		"dataDir", dataDir, "ttlSweepInterval", sweep)
 
 	var stores []*t4store.Store
+	// t4 is EMBEDDED, so there is no connection to lose — but "no remote" is not the same
+	// as "always healthy", and a probe that can only answer yes is the defect this whole
+	// seam exists to fix. Reading the current revision touches the store for real: it fails
+	// if the node is closed or its data directory has gone away.
+	factory.CreateSQLiteHealthCheck = func(
+		_ storagebackend.Config, _ <-chan struct{},
+	) (func() error, error) {
+		return func() error {
+			if node.CurrentRevision() == 0 {
+				return fmt.Errorf("t4 node reports revision 0: not open, or its data directory is gone")
+			}
+			return nil
+		}, nil
+	}
 	factory.CreateSQLite = func(
 		c storagebackend.ConfigForResource,
 		newFunc, newListFunc func() runtime.Object,

@@ -52,8 +52,30 @@ func Create(c storagebackend.ConfigForResource, newFunc, newListFunc func() runt
 	}
 }
 
+// CreateSQLiteHealthCheck is the health/readiness twin of CreateSQLite, and it exists
+// because its ABSENCE cost a four-minute control-plane outage nobody's monitoring saw.
+//
+// Create (above) short-circuits on c.SQLiteDB, but CreateHealthCheck and CreateReadyCheck
+// did not: they dispatch on c.Type, which a non-etcd backend leaves unset, so they built an
+// etcd3 probe against an --etcd-servers value that is a placeholder. That probe fails
+// permanently, so cmd/kube-apiserver-sqlite set SkipHealthEndpoints and removed the storage
+// probe ENTIRELY rather than let it report false unhealth — a reasonable local decision that
+// left /healthz and /readyz structurally unable to notice the datastore was gone. On
+// 2026-08-13 both returned 200 for the whole window in which PostgreSQL could not serve a
+// single query.
+//
+// A readiness probe that does not touch the datastore cannot answer "can this apiserver
+// serve", only "is this process alive" — and a probe that answers a narrower question than
+// the one being asked does not return "unknown", it returns "yes".
+//
+// Left nil, behaviour is exactly as before.
+var CreateSQLiteHealthCheck func(c storagebackend.Config, stopCh <-chan struct{}) (func() error, error)
+
 // CreateHealthCheck creates a healthcheck function based on given config.
 func CreateHealthCheck(c storagebackend.Config, stopCh <-chan struct{}) (func() error, error) {
+	if c.SQLiteDB != nil && CreateSQLiteHealthCheck != nil {
+		return CreateSQLiteHealthCheck(c, stopCh)
+	}
 	switch c.Type {
 	case storagebackend.StorageTypeETCD2:
 		return nil, fmt.Errorf("%s is no longer a supported storage backend", c.Type)
@@ -65,6 +87,9 @@ func CreateHealthCheck(c storagebackend.Config, stopCh <-chan struct{}) (func() 
 }
 
 func CreateReadyCheck(c storagebackend.Config, stopCh <-chan struct{}) (func() error, error) {
+	if c.SQLiteDB != nil && CreateSQLiteHealthCheck != nil {
+		return CreateSQLiteHealthCheck(c, stopCh)
+	}
 	switch c.Type {
 	case storagebackend.StorageTypeETCD2:
 		return nil, fmt.Errorf("%s is no longer a supported storage backend", c.Type)

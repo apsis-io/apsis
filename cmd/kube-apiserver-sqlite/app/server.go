@@ -263,6 +263,11 @@ func NewSQLiteAPIServerCommand() *cobra.Command {
 // struct copying, so this one assignment reaches every storage construction
 // call site in the app uniformly instead of needing each one found and
 // patched individually.
+// storageProbeTimeout bounds the readiness probe's datastore round-trip. It must be well
+// under the kubelet's probe period so a wedged datastore reports unready rather than
+// hanging the probe — a probe that never answers is a third way to say "yes".
+const storageProbeTimeout = 2 * time.Second
+
 func runWithSQLite(ctx context.Context, opts options.CompletedOptions) error {
 	var openOpts []sqlstore.Option
 	if sqliteSynchronous != "" {
@@ -332,7 +337,6 @@ func runWithSQLite(ctx context.Context, opts options.CompletedOptions) error {
 	// storagebackend hook + SQLiteDB marker; returns early, SQLite path unchanged.
 	if sqlitePgDSN != "" {
 		klog.InfoS("kube-apiserver-sqlite: storing objects via pgstore (Postgres), not etcd")
-		opts.Etcd.SkipHealthEndpoints = true
 		feature.DefaultFeatureSupportChecker.MarkSupported(storage.RequestWatchProgress)
 		marker, err := pgConfigureBackend(context.Background(), sqlitePgDSN, sqliteCompactionInterval, sqlitePgReplicaReads)
 		if err != nil {
@@ -344,7 +348,6 @@ func runWithSQLite(ctx context.Context, opts options.CompletedOptions) error {
 	// t4 (t4store) path: same shape as the Postgres path above — build-tagged so the default
 	// image carries no t4 dependency, same CreateSQLite hook, same SQLiteDB marker.
 	if sqliteT4DataDir != "" {
-		opts.Etcd.SkipHealthEndpoints = true
 		feature.DefaultFeatureSupportChecker.MarkSupported(storage.RequestWatchProgress)
 		marker, closeFn, err := t4ConfigureBackend(context.Background(), sqliteT4DataDir,
 			sqliteT4Archive, sqliteT4ArchiveSync, sqliteCompactionInterval)
@@ -366,14 +369,18 @@ func runWithSQLite(ctx context.Context, opts options.CompletedOptions) error {
 	if err != nil {
 		return fmt.Errorf("opening sqlite storage at %q: %w", sqliteFile, err)
 	}
-	// The etcd healthz/readyz probe EtcdOptions normally registers always
-	// fails here (there's no real etcd behind --etcd-servers, it's a dummy
-	// value only needed to pass Validate()), which blocks anything that
-	// waits on a fully-green apiserver /healthz before proceeding —
-	// kube-controller-manager does exactly that at startup. Skip
-	// registering that probe entirely rather than let it report false
-	// unhealth for a check that was never meaningful here.
-	opts.Etcd.SkipHealthEndpoints = true
+	// The etcd healthz/readyz probe EtcdOptions normally registers always failed here
+	// (there is no real etcd behind --etcd-servers; it is a dummy value only needed to
+	// pass Validate()), which blocked anything waiting on a fully-green /healthz —
+	// kube-controller-manager does exactly that at startup. We used to skip the probe
+	// ENTIRELY, which fixed the false red and created a worse silence: /healthz and
+	// /readyz then had no way to notice the datastore was gone at all, and on 2026-08-13
+	// both returned 200 for four minutes while the backing database could not serve a
+	// single query. Now the probe is REPLACED rather than removed — see
+	// factory.CreateSQLiteHealthCheck below, registered before app.NewConfig so
+	// EtcdOptions.ApplyTo picks it up. It still appears as "etcd"/"etcd-readiness" in
+	// /readyz?verbose: those names are hardcoded upstream and renaming them is a bigger
+	// patch than this is worth.
 	// Without this, pkg/storage/cacher.Cacher.Watch rejects every
 	// SendInitialEvents+NotOlderThan watch-list request outright (the
 	// modern client-go informer pattern) with "the required storage
@@ -403,6 +410,15 @@ func runWithSQLite(ctx context.Context, opts options.CompletedOptions) error {
 	) (storage.Interface, factory.DestroyFunc, error) {
 		s := sqlstore.New(db, c.Codec, newFunc, newListFunc, resourcePrefix, c.GroupResource)
 		return s, func() {}, nil
+	}
+	factory.CreateSQLiteHealthCheck = func(
+		_ storagebackend.Config, _ <-chan struct{},
+	) (func() error, error) {
+		return func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), storageProbeTimeout)
+			defer cancel()
+			return db.Ping(ctx)
+		}, nil
 	}
 	opts.Etcd.StorageConfig.SQLiteDB = db
 

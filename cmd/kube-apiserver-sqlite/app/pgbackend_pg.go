@@ -33,6 +33,18 @@ func pgConfigureBackend(ctx context.Context, dsn string, compaction time.Duratio
 		klog.InfoS("kube-apiserver-sqlite: enabling pgstore compaction/TTL sweep", "interval", compaction)
 		pgdb.StartMaintenance(compaction)
 	}
+	// The datastore half of /readyz. Without it the probe answers "this process is alive"
+	// and nothing more, which is how a four-minute outage on 2026-08-13 reported 200
+	// throughout while PostgreSQL refused every query with 57P03.
+	factory.CreateSQLiteHealthCheck = func(
+		_ storagebackend.Config, _ <-chan struct{},
+	) (func() error, error) {
+		return func() error {
+			pctx, cancel := context.WithTimeout(context.Background(), storageProbeTimeout)
+			defer cancel()
+			return pgdb.Ping(pctx)
+		}, nil
+	}
 	factory.CreateSQLite = func(
 		c storagebackend.ConfigForResource,
 		newFunc, newListFunc func() runtime.Object,
