@@ -105,12 +105,21 @@ bootstrap:
         # outage during an ordinary deploy, with /healthz green throughout.
         #
         # 30s is comfortably above our client's 10s standby-update interval (so a healthy
-        # stream is never killed) and comfortably under the 120s grace period (so the
-        # pathological case resolves inside it rather than by SIGKILL). The confirm in
-        # confirmAndEnd handles the shutdown we control; THIS handles every way a client
-        # can vanish that we do not — an OOM kill, a crash, a severed network. Shipping
-        # only the other half leaves the outage reproducible with `kill -9` on the
-        # apiserver.
+        # stream is never killed) and comfortably under the 120s grace period.
+        #
+        # *** THE JUSTIFICATION BELOW IS UNPROVEN AND THE 60s DEFAULT IS EVIDENCE AGAINST IT.
+        # DO NOT TREAT THIS LINE AS A FIX. *** The claim was that it bounds a client which
+        # vanished without closing its socket — an OOM kill, a crash, a severed network. What
+        # is MEASURED is the opposite of encouraging: the 2026-08-13 hang ran with
+        # wal_sender_timeout at its 60s default genuinely in force and was not bounded at all,
+        # and a deliberately stuck client 17 kB behind does not hold a fast shutdown either
+        # (1.18s against a 263ms floor — TestStuckLogicalClientBlocksFastShutdown). The
+        # vanished-client case specifically is UNTESTED: reproducing it needs a connection
+        # that dies without a FIN, which cannot be built without manipulating the network.
+        #
+        # It is kept because a bound on a wait that currently has none is defensible on its
+        # own, and because lowering 60 -> 30 costs little. It is NOT kept on the strength of
+        # fixing the outage, and the next person should not infer that it did.
         wal_sender_timeout: 30s
 
         # Sync-rep mode (design §7.1): remote_write acks once the WAL record is written
