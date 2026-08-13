@@ -63,6 +63,14 @@ gosu postgres /usr/local/bin/patroni-pmguard.sh &
 # Maintain synchronized_standby_slots on the primary (gap-free watch across failover —
 # see patroni-syncslots.sh). Background loop beside Patroni, as postgres; it retries
 # until PG is up and reparents to Patroni (PID 1 after the exec below), dying with it.
+# RECONCILE THE DYNAMIC CONFIG INTO THE DCS. Everything under bootstrap.dcs in patroni.yml
+# applies ONLY when Patroni initialises a new cluster; on an existing one the DCS is the
+# source of truth and the file is decoration. We shipped primary_stop_timeout and
+# wal_sender_timeout on 2026-08-13 to bound a control-plane hang, verified them inside the
+# running container, and measured no change — because neither was ever in effect. One-shot,
+# never fatal, opt out with PATRONI_SKIP_DCS_RECONCILE=1.
+gosu postgres /usr/local/bin/patroni-dcs-reconcile.sh &
+
 gosu postgres /usr/local/bin/patroni-syncslots.sh &
 
 exec gosu postgres patroni /etc/patroni/patroni.yml

@@ -24,6 +24,7 @@ COPY patroni.yml /etc/patroni/patroni.yml
 COPY patroni-entrypoint.sh /usr/local/bin/patroni-entrypoint.sh
 COPY patroni-post-init.sh /usr/local/bin/patroni-post-init.sh
 COPY patroni-syncslots.sh /usr/local/bin/patroni-syncslots.sh
+COPY patroni-dcs-reconcile.sh /usr/local/bin/patroni-dcs-reconcile.sh
 COPY patroni-pmguard.sh /usr/local/bin/patroni-pmguard.sh
 RUN chmod 0755 /usr/local/bin/patroni-entrypoint.sh /usr/local/bin/patroni-post-init.sh \
     /usr/local/bin/patroni-syncslots.sh /usr/local/bin/patroni-pmguard.sh
