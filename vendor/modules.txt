@@ -1400,29 +1400,21 @@ gopkg.in/natefinch/lumberjack.v2
 gopkg.in/yaml.v3
 # k8s.io/api v0.0.0 => ./staging/src/k8s.io/api
 ## explicit; go 1.26.0
-# k8s.io/api v0.37.0-alpha.2 => ./staging/src/k8s.io/api
-## explicit; go 1.26.0
 # k8s.io/api v0.37.0-rc.0 => ./staging/src/k8s.io/api
 ## explicit; go 1.26.0
 # k8s.io/apiextensions-apiserver v0.0.0 => ./staging/src/k8s.io/apiextensions-apiserver
 ## explicit; go 1.26.0
 # k8s.io/apimachinery v0.0.0 => ./staging/src/k8s.io/apimachinery
 ## explicit; go 1.26.0
-# k8s.io/apimachinery v0.37.0-alpha.2 => ./staging/src/k8s.io/apimachinery
-## explicit; go 1.26.0
 # k8s.io/apimachinery v0.37.0-rc.0 => ./staging/src/k8s.io/apimachinery
 ## explicit; go 1.26.0
 # k8s.io/apiserver v0.0.0 => ./staging/src/k8s.io/apiserver
-## explicit; go 1.26.0
-# k8s.io/apiserver v0.37.0-alpha.2 => ./staging/src/k8s.io/apiserver
 ## explicit; go 1.26.0
 # k8s.io/apiserver v0.37.0-rc.0 => ./staging/src/k8s.io/apiserver
 ## explicit; go 1.26.0
 # k8s.io/cli-runtime v0.0.0 => ./staging/src/k8s.io/cli-runtime
 ## explicit; go 1.26.0
 # k8s.io/client-go v0.0.0 => ./staging/src/k8s.io/client-go
-## explicit; go 1.26.0
-# k8s.io/client-go v0.37.0-alpha.2 => ./staging/src/k8s.io/client-go
 ## explicit; go 1.26.0
 # k8s.io/client-go v0.37.0-rc.0 => ./staging/src/k8s.io/client-go
 ## explicit; go 1.26.0
@@ -1433,8 +1425,6 @@ gopkg.in/yaml.v3
 # k8s.io/code-generator v0.0.0 => ./staging/src/k8s.io/code-generator
 ## explicit; go 1.26.0
 # k8s.io/component-base v0.0.0 => ./staging/src/k8s.io/component-base
-## explicit; go 1.26.0
-# k8s.io/component-base v0.37.0-alpha.2 => ./staging/src/k8s.io/component-base
 ## explicit; go 1.26.0
 # k8s.io/component-base v0.37.0-rc.0 => ./staging/src/k8s.io/component-base
 ## explicit; go 1.26.0
@@ -1480,8 +1470,6 @@ k8s.io/klog/v2/ktesting/init
 k8s.io/klog/v2/test
 k8s.io/klog/v2/textlogger
 # k8s.io/kms v0.0.0 => ./staging/src/k8s.io/kms
-## explicit; go 1.26.0
-# k8s.io/kms v0.37.0-alpha.2 => ./staging/src/k8s.io/kms
 ## explicit; go 1.26.0
 # k8s.io/kms v0.37.0-rc.0 => ./staging/src/k8s.io/kms
 ## explicit; go 1.26.0
@@ -1543,8 +1531,6 @@ k8s.io/kube-openapi/pkg/validation/validate
 # k8s.io/sample-apiserver v0.0.0 => ./staging/src/k8s.io/sample-apiserver
 ## explicit; go 1.26.0
 # k8s.io/streaming v0.0.0 => ./staging/src/k8s.io/streaming
-## explicit; go 1.26.0
-# k8s.io/streaming v0.37.0-alpha.2 => ./staging/src/k8s.io/streaming
 ## explicit; go 1.26.0
 # k8s.io/streaming v0.37.0-rc.0 => ./staging/src/k8s.io/streaming
 ## explicit; go 1.26.0
