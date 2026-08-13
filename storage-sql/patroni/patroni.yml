@@ -38,6 +38,38 @@ bootstrap:
     # availability for the never-lose-an-acked-commit guarantee (design §5).
     synchronous_mode_strict: false
 
+    # BOUND PATRONI'S OWN WAIT FOR POSTGRES TO STOP. Without this, Patroni's _do_stop has NO
+    # bound at all: with stop_timeout None, its controldata polling loop can only exit when
+    # pg_controldata reports "shut down", and the final postmaster.wait() is passed no timeout
+    # whatsoever. So a postgres that does not finish shutting down leaves Patroni sleeping and
+    # polling, logging nothing, until something else kills it.
+    #
+    # That is not hypothetical: on 2026-08-13 engix99 lost its control plane for four minutes
+    # and BOTH Patroni and postgres were still alive when systemd SIGKILLed the whole unit at
+    # the 120s terminationGracePeriodSeconds — 117 seconds of silence from a live process with
+    # nothing to report, because it was waiting by design.
+    #
+    # Patroni makes this setting effective only under synchronous_mode, which we set above for
+    # revision-space correctness — so it is precisely the setting that applies here, and
+    # precisely the one that was never set.
+    #
+    # A SECOND REASON, FOUND AFTER THE FIRST: engix99 runs kernel.hung_task_panic=1 with
+    # hung_task_timeout_secs=120 — the SAME number as terminationGracePeriodSeconds. So there
+    # are two 120-second timers on that host and they have different consequences: one
+    # SIGKILLs the cgroup, the other PANICS THE MACHINE. The 2026-08-13 hang resolved on the
+    # benign side by roughly three seconds. A larger checkpoint, more WAL or a busier box
+    # moves the outcome from a four-minute outage to a panicked control-plane host, and
+    # nothing makes that transition visible in advance. Bounding Patroni's escalation well
+    # under both is worth more than bounding it under the grace period alone.
+    #
+    # 60s: generous enough that a shutdown checkpoint on a real control-plane database is not
+    # cut short (Patroni escalates to terminate_postmaster, an IMMEDIATE shutdown, which costs
+    # crash recovery on the next start), and far enough under the 120s grace that the
+    # escalation has room to complete. THIS DOES NOT FIX A HANG. It stops a hang ending in
+    # every process in the cgroup being killed at once, and bounds the outage at a number we
+    # chose rather than at whatever the pod's grace period happens to be.
+    primary_stop_timeout: 60
+
     postgresql:
       use_pg_rewind: true
       use_slots: true
