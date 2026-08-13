@@ -505,6 +505,56 @@ func (r *logicalReader) overflowAll() {
 	}
 }
 
+// logreplGoodbyeTimeout bounds the farewell below. It exists so that a server which is
+// already wedged cannot wedge US: without it, hanging our own shutdown would just move
+// the 120s hang from PostgreSQL to the apiserver.
+var logreplGoodbyeTimeout = 3 * time.Second
+
+// confirmAndEnd tells the server where we got to, and that we are done, BEFORE the
+// connection goes away.
+//
+// WHY IT MATTERS, and it is not politeness: a logical walsender exits only when the
+// client's FLUSH position reaches what the server sent (WalSndDone). PostgreSQL cannot
+// finish shutting down until every walsender has exited. If we simply drop the
+// connection, the server is left waiting for a confirmation from a client that no longer
+// exists — and it has no bound on that wait unless wal_sender_timeout is set (see
+// patroni.yml, which now sets it; this and that are a PAIR).
+//
+// CONFIRMING FIRST IS WHAT MAKES THE RACE UNLOSEABLE. After this, the walsender's exit
+// condition is ALREADY SATISFIED, so it does not matter whether the server ever learns we
+// are gone: it has everything it was waiting for. A clean FIN would usually tell it
+// anyway, but a container whose network namespace is torn down mid-connection sends no
+// FIN at all, which is exactly the case that burned a 120s grace period and ended in
+// SIGKILL and crash recovery on 2026-08-13.
+//
+// Best effort by construction. If the stream ended because the connection broke, both
+// sends fail immediately and harmlessly — the server already knows, because a broken
+// connection is how it found out.
+func (r *logicalReader) confirmAndEnd(conn *pgconn.PgConn, pos pglogrepl.LSN) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// WALWritePosition alone is enough: pglogrepl assigns it to the flush and apply
+		// positions when those are zero, and FLUSH is the one WalSndDone reads.
+		if err := pglogrepl.SendStandbyStatusUpdate(context.Background(), conn,
+			pglogrepl.StandbyStatusUpdate{WALWritePosition: pos}); err != nil {
+			klog.V(2).Infof("pgstore: final position confirm on shutdown failed (harmless if the connection was already down): %v", err)
+			return
+		}
+		// CopyDone is the explicit "the stream is over" that lets the walsender conclude
+		// now rather than on its next check. It waits for the server's reply, which is
+		// why the whole thing is bounded above.
+		if _, err := pglogrepl.SendStandbyCopyDone(context.Background(), conn); err != nil {
+			klog.V(2).Infof("pgstore: CopyDone on shutdown failed: %v", err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(logreplGoodbyeTimeout):
+		klog.V(2).Infof("pgstore: shutdown farewell did not complete within %s; closing anyway", logreplGoodbyeTimeout)
+	}
+}
+
 func (r *logicalReader) close() {
 	r.cancel()
 	<-r.done
@@ -528,10 +578,12 @@ func (r *logicalReader) run(conn *pgconn.PgConn, startLSN pglogrepl.LSN) {
 		r.lastMessageAt.Store(time.Now().UnixNano())
 		clientXLogPos = r.receive(conn, clientXLogPos)
 		r.streamAttached.Store(false)
-		conn.Close(context.Background())
 		if r.stopCtx.Err() != nil {
+			r.confirmAndEnd(conn, clientXLogPos)
+			conn.Close(context.Background())
 			return // deliberate Close
 		}
+		conn.Close(context.Background())
 		r.noteStreamEnd(time.Since(streamStart) >= minHealthyStream)
 		r.maybeRecreateSlot()
 
