@@ -68,6 +68,14 @@ bootstrap:
     # escalation has room to complete. THIS DOES NOT FIX A HANG. It stops a hang ending in
     # every process in the cgroup being killed at once, and bounds the outage at a number we
     # chose rather than at whatever the pod's grace period happens to be.
+    # THE VALUE IS BOUNDED ON BOTH SIDES, which is not obvious from either reason above and is
+    # the first thing someone asking "can I lower this?" needs:
+    #   ABOVE  a legitimate shutdown checkpoint on a real control-plane database, because the
+    #          escalation is an IMMEDIATE shutdown and costs crash recovery on the next start
+    #   ABOVE  a diagnostic window — the /proc capture for this hang needs one pass over six
+    #          pids, and the timeout is what makes that capture safe to take at all
+    #   BELOW  120s, twice over: terminationGracePeriodSeconds, and kernel.hung_task_panic
+    # Lowering it toward the capture window or raising it toward 120 gives up one of those.
     primary_stop_timeout: 60
 
     postgresql:
