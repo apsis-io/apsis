@@ -365,8 +365,23 @@ build_image() {
 		d="$imgdir/$arch/$binname-ctx"
 		mkdir -p "$d" || exit 1
 		cp "$imgdir/$arch/$binname" "$d/$binname" || exit 1
+		# BASE IS OVERRIDABLE, AND THE DEFAULT IS STILL THE HARDENED ONE. cgr.dev has been
+		# returning 403 for the chainguard base since 2026-08-13, which blocks this stage
+		# entirely — including diagnostic builds that have nothing to do with hardening. The
+		# override exists so a DIAGNOSTIC image can be built from a registry that answers
+		# (e.g. IMAGE_BASE=docker.io/library/debian:trixie-slim), not so anyone can quietly
+		# ship a different base: it must be set explicitly, it is logged below, and the
+		# exec-the-binary check further down still has to pass on whatever base is used —
+		# which is the check that actually catches an incompatible one.
+		#
+		# Any image built with an override is a DIAGNOSTIC ARTIFACT. Do not roll one to a
+		# control plane as if it were the real thing.
+		base="${IMAGE_BASE:-cgr.dev/chainguard/glibc-dynamic:latest}"
+		if [ -n "${IMAGE_BASE:-}" ]; then
+			echo "images: *** DIAGNOSTIC BUILD: base overridden to $base (default is the chainguard glibc-dynamic base) ***"
+		fi
 		cat >"$d/Containerfile" <<EOF
-FROM cgr.dev/chainguard/glibc-dynamic:latest
+FROM $base
 COPY $binname $entrypoint
 ENTRYPOINT ["$entrypoint"]
 EOF

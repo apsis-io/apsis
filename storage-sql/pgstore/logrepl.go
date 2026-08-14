@@ -759,6 +759,19 @@ func (r *logicalReader) receive(conn *pgconn.PgConn, startPos pglogrepl.LSN) pgl
 			return clientXLogPos
 		}
 		if time.Now().After(nextStandby) {
+			// DIAGNOSTIC (#20 logical-walsender shutdown spin). This position IS the
+			// server's sentPtr: a keepalive advertises sentPtr itself (walsender.c:4123
+			// sends `XLogRecPtrIsInvalid(writePtr) ? sentPtr : writePtr`, and WalSndDone
+			// pings with InvalidXLogRecPtr), and we adopt it at :832. So the LAST value
+			// logged here before a stream goes quiet is WHERE THE DECODER WAS WHEN IT GOT
+			// STUCK.
+			//
+			// That number is otherwise unobtainable: the postmaster refuses new
+			// connections with 57P03 for the entire shutdown window and terminates every
+			// regular backend, so no SQL sampler can survive to read it — we voided a
+			// live probe on exactly that, 65.85s after its last usable sample. The
+			// apiserver stays up during a postgres-only stop, so this log does survive.
+			klog.Infof("pgstore: logical reader at %s (slot %s)", clientXLogPos, logreplSlot)
 			if err := pglogrepl.SendStandbyStatusUpdate(context.Background(), conn,
 				pglogrepl.StandbyStatusUpdate{WALWritePosition: clientXLogPos}); err != nil {
 				return clientXLogPos // connection error: run reconnects
