@@ -2,13 +2,15 @@
 # breeze "images" stage command: builds kube-apiserver-sqlite (and its pgstore/t4store
 # variants), apoapsis, kube-scheduler, and kube-controller-manager for the given commit in an
 # isolated git worktree, packages each as a container image on the hardened
-# cgr.dev/chainguard/glibc-dynamic base (required: these are dynamically
+# chainguard/glibc-dynamic base -- pulled from docker.io, because cgr.dev has 403'd
+# since 2026-08-13; it is the same image (see the base= line below). The hardened
+# glibc base is required: these are dynamically
 # linked, cgo/glibc binaries -- the stock registry.k8s.io/kube-* images are
 # distroless-STATIC and won't exec them, see the commit history / saved
 # memory for the "execvp: No such file or directory" failure this caused at
-# the real cutover), verifies each image actually runs and reports the
-# expected version, and publishes both the binaries and the images (as OCI
-# archives) as breeze artifacts.
+# the real cutover. The stage then verifies each image actually runs and
+# reports the expected version, and publishes both the binaries and the images
+# (as OCI archives) as breeze artifacts.
 
 # HARD CPU CAP, not advice. nice and GOMAXPROCS are both advisory — they change scheduling
 # priority and Go's thread count, but nothing stops the compiler fan-out from touching every
@@ -365,18 +367,19 @@ build_image() {
 		d="$imgdir/$arch/$binname-ctx"
 		mkdir -p "$d" || exit 1
 		cp "$imgdir/$arch/$binname" "$d/$binname" || exit 1
-		# BASE IS OVERRIDABLE, AND THE DEFAULT IS STILL THE HARDENED ONE. cgr.dev has been
-		# returning 403 for the chainguard base since 2026-08-13, which blocks this stage
-		# entirely — including diagnostic builds that have nothing to do with hardening. The
-		# override exists so a DIAGNOSTIC image can be built from a registry that answers
-		# (e.g. IMAGE_BASE=docker.io/library/debian:trixie-slim), not so anyone can quietly
-		# ship a different base: it must be set explicitly, it is logged below, and the
-		# exec-the-binary check further down still has to pass on whatever base is used —
-		# which is the check that actually catches an incompatible one.
+		# SAME HARDENED BASE, REACHABLE REGISTRY. cgr.dev has returned 403 for
+		# chainguard/glibc-dynamic since 2026-08-13, which blocked this stage outright —
+		# and with it every roll, including the #20 fix. Chainguard mirrors the identical
+		# image to Docker Hub, so pulling it from docker.io/chainguard restores the build
+		# WITHOUT weakening anything: same glibc-dynamic base, same nonroot uid 65532, same
+		# reason we need it (these are dynamically linked cgo/glibc binaries that the
+		# distroless-STATIC registry.k8s.io images cannot exec).
 		#
-		# Any image built with an override is a DIAGNOSTIC ARTIFACT. Do not roll one to a
-		# control plane as if it were the real thing.
-		base="${IMAGE_BASE:-cgr.dev/chainguard/glibc-dynamic:latest}"
+		# IMAGE_BASE still overrides, for a genuinely different base during diagnosis. An
+		# override is logged loudly and produces a DIAGNOSTIC artifact — do not roll one to
+		# a control plane as if it were the real thing. Either way the exec-the-binary check
+		# below has to pass, which is what actually catches an incompatible base.
+		base="${IMAGE_BASE:-docker.io/chainguard/glibc-dynamic:latest}"
 		if [ -n "${IMAGE_BASE:-}" ]; then
 			echo "images: *** DIAGNOSTIC BUILD: base overridden to $base (default is the chainguard glibc-dynamic base) ***"
 		fi
