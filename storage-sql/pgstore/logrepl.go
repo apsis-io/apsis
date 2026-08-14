@@ -70,6 +70,20 @@ type logicalReader struct {
 	missedEvents func(ctx context.Context, afterRev, beforeRev uint64) (int, error)
 	// lastDecodedRev is the previous revision handed to the fan-out, for that gap check.
 	lastDecodedRev uint64
+	// gapCh carries gap checks OFF the delivery path. The check issues a pool query, and a
+	// synchronous query here blocks the replication receive loop — which stops draining the
+	// socket, backs up the walsender's output, and makes pq_is_send_pending() true, so
+	// WalSndLoop sleeps and the publisher's shutdown waits on us. Measured on engix99: a
+	// 402s shutdown with the walsender at ~1 tick/s (no spin), ≈13 × the 30s query timeout.
+	// The gap check is a DIAGNOSTIC; it must never be able to stall delivery.
+	// Depth ONE, deliberately. Gaps are not rare — rolled-back transactions leave them by
+	// design — and during a shutdown every queued check blocks the full query timeout
+	// against a pool that cannot serve. A deeper queue would just bank minutes of useless
+	// work; the check is a diagnostic and a dropped duplicate costs nothing.
+	gapCh     chan gapReq
+	gapWG     sync.WaitGroup
+	gapQueued atomic.Uint64 // gap checks accepted onto the queue
+	gapDone   atomic.Uint64 // gap checks finished (or dropped) — tests wait on equality
 	// recreateSlot repairs a slot that can no longer be decoded from (see
 	// maybeRecreateSlot). A field rather than a *DB reference so the reader keeps owning
 	// only the replication connection, and so tests can substitute it.
@@ -360,6 +374,7 @@ func (d *DB) startLogicalReader() (*logicalReader, error) {
 		stopCtx:      stopCtx,
 		cancel:       cancel,
 		done:         make(chan struct{}),
+		gapCh:        make(chan gapReq, 1),
 		recreateSlot: d.recreateLogicalSlot,
 		missedEvents: d.countEventsBetween,
 	}
@@ -388,6 +403,8 @@ func (d *DB) startLogicalReader() (*logicalReader, error) {
 		cancel()
 		return nil, err
 	}
+	r.gapWG.Add(1)
+	go r.gapChecker()
 	go r.run(conn, startLSN)
 	return r, nil
 }
@@ -557,6 +574,9 @@ func (r *logicalReader) confirmAndEnd(conn *pgconn.PgConn, pos pglogrepl.LSN) {
 
 func (r *logicalReader) close() {
 	r.cancel()
+	// The gap worker holds a pool connection while it queries. If close() returned before
+	// it exited, a stopped reader would leak that goroutine into whatever ran next.
+	r.gapWG.Wait()
 	<-r.done
 }
 
@@ -897,19 +917,58 @@ func (r *logicalReader) receive(conn *pgconn.PgConn, startPos pglogrepl.LSN) pgl
 // watcher now is. The only correct response is the expensive one: make everyone relist, and
 // say so loudly. Rare by construction, and vastly cheaper than being silently wrong for a
 // day.
+// gapReq is one queued gap check: "did anything exist between these two revisions?"
+type gapReq struct{ prev, rev uint64 }
+
+// checkForSkippedEvents records the decoded revision and, when the sequence jumps, QUEUES
+// the "did we skip anything?" query instead of running it here.
+//
+// The detection stays inline because it is pure bookkeeping and must see every event in
+// order. The QUERY does not: it is diagnostic, it talks to the database, and on the
+// delivery path a slow or unserviceable pool becomes a stalled reader — see gapCh.
 func (r *logicalReader) checkForSkippedEvents(rev uint64) {
 	prev := r.lastDecodedRev
 	r.lastDecodedRev = rev
 	// First event of this reader's life: nothing to compare against. The bridge from the
 	// events table is what covers everything before it.
-	if prev == 0 || rev <= prev+1 || r.missedEvents == nil {
+	if prev == 0 || rev <= prev+1 || r.missedEvents == nil || r.gapCh == nil {
 		return
 	}
+	select {
+	case r.gapCh <- gapReq{prev: prev, rev: rev}:
+		r.gapQueued.Add(1)
+	default:
+		// Dropping is deliberate and must be VISIBLE: an unbounded queue here would trade a
+		// stalled reader for unbounded memory, and a silent drop would make a missed skip
+		// indistinguishable from no skip.
+		klog.V(2).InfoS("pgstore: gap check dropped, queue full", "from", prev, "to", rev)
+	}
+}
+
+// gapChecker drains queued gap checks. One goroutine, so checks cannot fan out under load,
+// and it exits when the reader stops.
+func (r *logicalReader) gapChecker() {
+	defer r.gapWG.Done()
+	for {
+		select {
+		case <-r.stopCtx.Done():
+			return
+		case g, ok := <-r.gapCh:
+			if !ok {
+				return
+			}
+			r.runGapCheck(g)
+			r.gapDone.Add(1)
+		}
+	}
+}
+
+func (r *logicalReader) runGapCheck(g gapReq) {
 	ctx, cancel := context.WithTimeout(r.stopCtx, logreplConnectTimeout)
 	defer cancel()
-	missed, err := r.missedEvents(ctx, prev, rev)
+	missed, err := r.missedEvents(ctx, g.prev, g.rev)
 	if err != nil {
-		klog.V(2).InfoS("pgstore: could not check the decoded revision gap", "from", prev, "to", rev, "err", err)
+		klog.V(2).InfoS("pgstore: could not check the decoded revision gap", "from", g.prev, "to", g.rev, "err", err)
 		return
 	}
 	if missed == 0 {
@@ -919,8 +978,22 @@ func (r *logicalReader) checkForSkippedEvents(rev uint64) {
 		"They cannot be delivered now — every watcher is already past them — so all watchers "+
 		"are being forced to relist, which re-reads the same state from the database. Without "+
 		"this, the affected objects would stay wrong in every watch cache until something "+
-		"happened to write them again.", missed, prev, rev)
+		"happened to write them again.", missed, g.prev, g.rev)
 	r.overflowAll()
+}
+
+// waitGapChecks blocks until every ACCEPTED gap check has finished. Tests only — the
+// production path deliberately never waits, which is the entire point of the queue.
+// Counter equality rather than a sleep: a sleep would make these tests pass on timing
+// instead of on the thing they assert.
+func (r *logicalReader) waitGapChecks() {
+	deadline := time.Now().Add(5 * time.Second)
+	for r.gapDone.Load() < r.gapQueued.Load() {
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // handleWAL decodes one pgoutput logical message: RelationMessages record a
