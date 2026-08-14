@@ -854,7 +854,28 @@ func (r *logicalReader) receive(conn *pgconn.PgConn, startPos pglogrepl.LSN) pgl
 				continue
 			}
 			r.handleWAL(xld.WALData)
-			clientXLogPos = xld.WALStart + pglogrepl.LSN(len(xld.WALData))
+			// NEVER CLAIM A POSITION THE SERVER HAS NOT REPORTED. WALStart + len(WALData)
+			// is the idiom from pglogrepl's own example, and it is only correct for
+			// PHYSICAL replication, where WALData really is raw WAL bytes. Under logical
+			// decoding WALData is the OUTPUT PLUGIN'S message — pgoutput protocol bytes —
+			// whose length has no relationship to the WAL span the record occupied. The
+			// sum can therefore land AHEAD of anything the server ever sent.
+			//
+			// That is not cosmetic: it wedges every shutdown of a logical publisher.
+			// WalSndDone exits only when `sentPtr == replicatedPtr` EXACTLY
+			// (walsender.c), so a client permanently a few bytes ahead makes that equality
+			// unsatisfiable, proc_exit(0) is never reached, and the walsender spins at
+			// ~100% of a core until an external timeout kills the postmaster — Patroni's
+			// primary_stop_timeout, then SIGKILL and crash recovery. MEASURED on engix99
+			// by reading the walsender's own memory mid-hang: replicatedPtr was
+			// 0x676595842 against a sentPtr of 0x676595828, ahead by exactly 26 bytes,
+			// identical across six samples spanning 36 seconds.
+			//
+			// Capping is deliberately the narrow fix: it can only ever LOWER the position
+			// we confirm, so it cannot resurrect the over-confirming hazard the comment
+			// above warns about — a claim the server never made is exactly what this
+			// prevents.
+			clientXLogPos = clientPosFromXLogData(xld)
 		}
 	}
 }
@@ -1013,4 +1034,11 @@ func (r *logicalReader) reportStreamEnd(msg pgproto3.BackendMessage) {
 	default:
 		klog.Warningf("pgstore: unexpected %T on the replication stream; reconnecting", m)
 	}
+}
+
+// clientPosFromXLogData is the position we may confirm after processing one XLogData
+// message. It exists as a named function so the invariant below is testable: the value
+// can never exceed what the server itself reported.
+func clientPosFromXLogData(xld pglogrepl.XLogData) pglogrepl.LSN {
+	return min(xld.WALStart+pglogrepl.LSN(len(xld.WALData)), xld.ServerWALEnd)
 }
