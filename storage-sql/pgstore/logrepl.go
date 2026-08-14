@@ -83,7 +83,8 @@ type logicalReader struct {
 	gapCh     chan gapReq
 	gapWG     sync.WaitGroup
 	gapQueued atomic.Uint64 // gap checks accepted onto the queue
-	gapDone   atomic.Uint64 // gap checks finished (or dropped) — tests wait on equality
+	gapDone   atomic.Uint64 // gap checks FINISHED. A drop increments NEITHER counter, so the
+	// two still converge; tests wait on equality.
 	// recreateSlot repairs a slot that can no longer be decoded from (see
 	// maybeRecreateSlot). A field rather than a *DB reference so the reader keeps owning
 	// only the replication connection, and so tests can substitute it.
@@ -980,20 +981,6 @@ func (r *logicalReader) runGapCheck(g gapReq) {
 		"this, the affected objects would stay wrong in every watch cache until something "+
 		"happened to write them again.", missed, g.prev, g.rev)
 	r.overflowAll()
-}
-
-// waitGapChecks blocks until every ACCEPTED gap check has finished. Tests only — the
-// production path deliberately never waits, which is the entire point of the queue.
-// Counter equality rather than a sleep: a sleep would make these tests pass on timing
-// instead of on the thing they assert.
-func (r *logicalReader) waitGapChecks() {
-	deadline := time.Now().Add(5 * time.Second)
-	for r.gapDone.Load() < r.gapQueued.Load() {
-		if time.Now().After(deadline) {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 // handleWAL decodes one pgoutput logical message: RelationMessages record a
