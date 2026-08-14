@@ -78,6 +78,16 @@ bootstrap:
     #          pids, and the timeout is what makes that capture safe to take at all
     #   BELOW  120s — terminationGracePeriodSeconds, so Patroni escalates rather than the
     #          whole cgroup meeting SIGKILL. NOT because of hung_task_panic; see above.
+    #
+    # AND IT GOVERNS TWO WAITS, NOT ONE — a source fact, not an observed one, and the worst
+    # case is 2x this number. In Postgresql._do_stop the controldata polling loop has two
+    # exits: on its own timeout it sets stop_timeout = 0, so the following
+    # postmaster.wait(timeout=stop_timeout) returns at once and escalation is immediate. But
+    # if pg_control reaches "shut down" while the postmaster is still alive, it breaks with
+    # stop_timeout UNCHANGED and that same wait can then burn the full value again before
+    # terminate_postmaster is reached. Every run measured so far took the first exit (~62s at
+    # 60); the second is latent. Read this as "up to 120s at 60", and halve it if that matters
+    # more than not cutting a real shutdown checkpoint short.
     # Lowering it toward the capture window or raising it toward 120 gives up one of those.
     primary_stop_timeout: 60
 
