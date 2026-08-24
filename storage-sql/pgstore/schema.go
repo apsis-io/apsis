@@ -45,6 +45,18 @@ var schemaStmts = []string{
 		PRIMARY KEY (revision)
 	) PARTITION BY RANGE (revision)`,
 	`CREATE INDEX IF NOT EXISTS events_key_idx ON events (key, revision)`,
+	// PARTIAL, because the sweep's predicate is partial. PostgreSQL has NO native row TTL —
+	// no EXPIRE, and pg_cron/pg_partman are extensions this image does not ship — so lease
+	// expiry is our maintenance sweep, and the closest thing to a "Postgres TTL" is making
+	// that sweep's scan free. It was not: MEASURED on engix99, the sweep planned as
+	//
+	//   Seq Scan on objects ... Rows Removed by Filter: 30228, Buffers: shared hit=3591
+	//
+	// to find THREE expiring rows, on every maintenance tick. Only a tiny minority of
+	// objects ever carry a lease (3 of 30,231 there), so indexing the whole column would be
+	// mostly dead weight; WHERE lease_expires_at IS NOT NULL indexes exactly the rows the
+	// sweep can act on and skips the 99.99% it cannot.
+	`CREATE INDEX IF NOT EXISTS objects_lease_expiry_idx ON objects (lease_expires_at) WHERE lease_expires_at IS NOT NULL`,
 	`CREATE TABLE IF NOT EXISTS meta (
 		key   TEXT COLLATE "C" PRIMARY KEY,
 		value BIGINT NOT NULL

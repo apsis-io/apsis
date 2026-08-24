@@ -2,9 +2,13 @@ package pgstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"github.com/apsis-io/apsis/storage-sql/internal/storecore"
 	"time"
+
+	"github.com/apsis-io/apsis/storage-sql/internal/storecore"
+	"github.com/jackc/pgx/v5"
+	"k8s.io/klog/v2"
 )
 
 // StartMaintenance runs a background loop that, every interval, compacts old
@@ -33,6 +37,9 @@ func (d *DB) maintenanceLoop(interval time.Duration) {
 			ctx := context.Background()
 			_ = ensureUpcomingPartitions(ctx, d.pool) // stay ahead of the write frontier
 			d.compactEvents(ctx, interval)
+			// Before the sweep, so a repaired lease is retired on this same tick rather
+			// than waiting for the next one.
+			d.repairLegacyEventLeases(ctx)
 			d.sweepExpiredObjects(ctx)
 		}
 	}
@@ -85,6 +92,39 @@ func (d *DB) compactEvents(ctx context.Context, retentionWindow time.Duration) {
 // compactionBatchSize bounds one reclaim round, so a large first-run backlog doesn't hold a
 // single statement (and its locks) open for the whole thing.
 const compactionBatchSize = 5000
+
+// SweepIntervalFor returns how often the lease sweep should run for a given TTL.
+//
+// THE POINT IS THAT LATENESS IS RELATIVE. An object with a 1h lease that dies 10 minutes
+// late is 17% late and nobody notices; the same 10 minutes against a 1-minute lease is
+// absurd, and against a 30-day lease it is pointless precision paid for on every tick. So
+// the budget widens with the TTL rather than staying a fixed fraction of it:
+//
+//	TTL      sweep        lateness
+//	1h       10m          ~17%
+//	24h      1h           ~4%
+//	7d       1d           ~14%
+//	30d      7d           ~23%
+//
+// This is POLICY, not a derivation — the table is the specification and the buckets exist
+// so the behaviour is legible and testable rather than emergent from an arithmetic that
+// happens to fit. Clamped at both ends: never busier than once a minute (the sweep takes
+// locks and writes tombstones), never lazier than weekly (an unbounded lease horizon should
+// still get checked occasionally).
+func SweepIntervalFor(ttl time.Duration) time.Duration {
+	switch {
+	case ttl <= 0:
+		return time.Hour // no TTL in play: the due-check makes these ticks nearly free
+	case ttl <= time.Hour:
+		return max(ttl/6, time.Minute)
+	case ttl <= 24*time.Hour:
+		return time.Hour
+	case ttl <= 7*24*time.Hour:
+		return 24 * time.Hour
+	default:
+		return 7 * 24 * time.Hour
+	}
+}
 
 // reclaimCompactedEvents removes the history at or below the watermark that nothing can
 // still need, then drops any partition that this emptied.
@@ -169,6 +209,25 @@ func (d *DB) dropEmptyCompactedPartitions(ctx context.Context, watermark uint64)
 // sqlstore.sweepExpiredObjects. Best-effort.
 func (d *DB) sweepExpiredObjects(ctx context.Context) {
 	now := time.Now().Unix()
+
+	// DUE-CHECK FIRST, so the reaper paces itself off the TTLs actually in use instead of
+	// off the tick. The longer the leases, the more ticks this returns on — a 24h event-ttl
+	// means ~24h of ticks where the only cost is one index probe, and no configuration has
+	// to be kept in sync with the TTL to make that true.
+	//
+	// It is an index probe rather than a scan only because of objects_lease_expiry_idx
+	// (schema.go): the same partial predicate, so MIN is an index-min. Without it this was a
+	// full Seq Scan — MEASURED at 30,228 rows filtered and 3,591 buffers to find 3 expiring
+	// rows, on every tick.
+	var due *int64
+	if err := d.pool.QueryRow(ctx,
+		`SELECT MIN(lease_expires_at) FROM objects WHERE lease_expires_at IS NOT NULL`).Scan(&due); err != nil {
+		return
+	}
+	if due == nil || *due >= now {
+		return // nothing carries a lease, or nothing has come due yet
+	}
+
 	rows, err := d.pool.Query(ctx,
 		`SELECT key, mod_revision FROM objects WHERE lease_expires_at IS NOT NULL AND lease_expires_at < $1`, now)
 	if err != nil {
@@ -230,4 +289,95 @@ func (d *DB) deleteThroughEvents(ctx context.Context, key string, expectRev uint
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// legacyEventLeaseKey records the high-water create_revision of the leaked Event objects
+// this repair is allowed to touch, so it can never reach an Event written after the fix.
+const legacyEventLeaseKey = "legacy_event_lease_max_rev"
+
+// legacyEventLeaseBatch bounds one repair round. Each repaired row becomes a sweep
+// deletion, and each deletion is a Deleted event every watcher sees — so this is a
+// watch-traffic budget, not a SQL one, and it is deliberately far smaller than
+// compactionBatchSize.
+const legacyEventLeaseBatch = 200
+
+// repairLegacyEventLeases gives a deadline to Event objects that were written without one,
+// so the ordinary sweep can retire them.
+//
+// THE DEFECT: expiry is driven by lease_expires_at, and sweepExpiredObjects selects
+// `WHERE lease_expires_at IS NOT NULL`. A NULL lease is not "expired long ago", it is "no
+// deadline exists" — so an object written before the TTL was being persisted is IMMORTAL BY
+// CONSTRUCTION, and no amount of sweeping can ever reach it. MEASURED on engix99:
+// *** 29,579 of 29,580 Kubernetes Event objects had lease_expires_at IS NULL ***, create
+// revisions 3,689 to 2,147,151, still being served by the Events API fifty days on. Every
+// Event written since carries a correct lease and is retired on time.
+//
+// WHY BACKFILL A DEADLINE RATHER THAN DELETE THE ROWS: deleting in SQL makes rows vanish
+// underneath live watchers, which is precisely the silent-divergence failure the watch
+// layer exists to prevent. Setting a deadline routes them through deleteThroughEvents like
+// any other expiry — CAS-conditioned on mod_revision, emitting a real Deleted event — so
+// this reuses the tested path instead of adding a second, untested way to remove an object.
+//
+// WHY A HIGH-WATER MARK: "NULL lease" is a legitimate state — it is what a caller asking
+// for no expiry gets. Pinning the repair to the revisions that existed when it FIRST RAN
+// means that if anyone ever runs the apiserver with --event-ttl=0 on purpose, their Events
+// are out of reach of this code forever. The repair can only ever shrink a fixed,
+// already-existing population, and becomes a permanent no-op once it has.
+func (d *DB) repairLegacyEventLeases(ctx context.Context) {
+	var hw uint64
+	err := d.pool.QueryRow(ctx, `SELECT value FROM meta WHERE key = $1`, legacyEventLeaseKey).Scan(&hw)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// First run: fix the population NOW, before any further writes can join it.
+		if err := d.pool.QueryRow(ctx,
+			`SELECT COALESCE(MAX(create_revision), 0) FROM objects
+			  WHERE key LIKE '/events/%' AND lease_expires_at IS NULL`).Scan(&hw); err != nil {
+			return
+		}
+		if _, err := d.pool.Exec(ctx,
+			`INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
+			legacyEventLeaseKey, hw); err != nil {
+			return
+		}
+		if hw > 0 {
+			klog.Warningf("pgstore: %d legacy Event object(s) were stored without a lease and "+
+				"cannot expire; giving them a deadline up to revision %d so the sweep can retire "+
+				"them (they will be deleted through the events log, %d per round)",
+				d.countLegacyEventLeases(ctx, hw), hw, legacyEventLeaseBatch)
+		}
+	case err != nil:
+		return
+	}
+	if hw == 0 {
+		return // nothing to do, ever
+	}
+
+	tag, err := d.pool.Exec(ctx,
+		`UPDATE objects SET lease_expires_at = $1
+		  WHERE key IN (SELECT key FROM objects
+		                 WHERE key LIKE '/events/%' AND lease_expires_at IS NULL
+		                   AND create_revision <= $2
+		                 LIMIT $3)`,
+		time.Now().Unix(), hw, legacyEventLeaseBatch)
+	if err != nil {
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		// Done: park the watermark at 0 so this is a single meta read from here on.
+		if _, err := d.pool.Exec(ctx,
+			`UPDATE meta SET value = 0 WHERE key = $1`, legacyEventLeaseKey); err == nil {
+			klog.Infof("pgstore: legacy Event lease repair complete; no unexpirable Event objects remain")
+		}
+	}
+}
+
+// countLegacyEventLeases is for the one-time log line above: reporting "29,579 objects" is
+// what makes the warning actionable, and a count nobody reads is worth one query once.
+func (d *DB) countLegacyEventLeases(ctx context.Context, hw uint64) int64 {
+	var n int64
+	_ = d.pool.QueryRow(ctx,
+		`SELECT count(*) FROM objects
+		  WHERE key LIKE '/events/%' AND lease_expires_at IS NULL AND create_revision <= $1`,
+		hw).Scan(&n)
+	return n
 }
