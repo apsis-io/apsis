@@ -30,6 +30,14 @@ CREATE TABLE IF NOT EXISTS meta (
 	key   TEXT PRIMARY KEY,
 	value INTEGER NOT NULL
 );
+
+-- Only a handful of objects ever carry a lease (corev1 Events within their
+-- --event-ttl), so a partial index on just the leased rows keeps the TTL sweep's
+-- scan and its MIN(lease_expires_at) due-check cheap without indexing every
+-- object row. Created IF NOT EXISTS on every Setup, so existing databases pick
+-- it up on their next boot with no migration step.
+CREATE INDEX IF NOT EXISTS objects_lease_expiry_idx
+	ON objects (lease_expires_at) WHERE lease_expires_at IS NOT NULL;
 `
 
 // Setup applies the schema to db, migrates it forward if it already exists

@@ -3,9 +3,12 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"github.com/apsis-io/apsis/storage-sql/internal/storecore"
 	"time"
+
+	"github.com/apsis-io/apsis/storage-sql/internal/storecore"
+	"k8s.io/klog/v2"
 )
 
 // incrementalVacuumPages caps how many freelist pages one maintenance tick
@@ -74,6 +77,9 @@ func (d *DB) maybeMaintain(ctx context.Context, interval time.Duration, consecut
 		return false
 	}
 	d.compactEvents(ctx, interval)
+	// Before the sweep, so a repaired lease is retired on this same tick rather
+	// than waiting for the next one.
+	d.repairLegacyEventLeases(ctx)
 	d.sweepExpiredObjects(ctx)
 	d.incrementalVacuum(ctx)
 	return true
@@ -181,6 +187,23 @@ func (d *DB) compactEvents(ctx context.Context, retentionWindow time.Duration) {
 // lazily-filtered read).
 func (d *DB) sweepExpiredObjects(ctx context.Context) {
 	now := time.Now().Unix()
+
+	// DUE-CHECK FIRST, so the reaper paces itself off the TTLs actually in use instead of
+	// off the tick: the longer the leases, the more ticks this returns on, and no knob has
+	// to be kept in sync with the TTL to make that true. It's an index probe rather than a
+	// scan because of objects_lease_expiry_idx (schema.go) — the same partial predicate, so
+	// MIN is an index-min. (pgstore measured its equivalent without the due-check planning
+	// as a full scan touching thousands of buffers to find three expiring rows, every tick.)
+	var due sql.NullInt64
+	if err := d.read.QueryRowContext(ctx,
+		`SELECT MIN(lease_expires_at) FROM objects WHERE lease_expires_at IS NOT NULL`).Scan(&due); err != nil {
+		d.emit(Event{Kind: EventError, Op: "ttl-sweep", Err: err})
+		return
+	}
+	if !due.Valid || due.Int64 >= now {
+		return // nothing carries a lease, or nothing has come due yet
+	}
+
 	rows, err := d.read.QueryContext(ctx,
 		`SELECT key, mod_revision FROM objects WHERE lease_expires_at IS NOT NULL AND lease_expires_at < ?`, now)
 	if err != nil {
@@ -220,6 +243,98 @@ func (d *DB) sweepExpiredObjects(ctx context.Context) {
 	if expired > 0 {
 		d.emit(Event{Kind: EventTTLExpire, Count: expired})
 	}
+}
+
+// legacyEventLeaseKey records the high-water create_revision of the leaked Event objects
+// this repair is allowed to touch, so it can never reach an Event written after the fix.
+const legacyEventLeaseKey = "legacy_event_lease_max_rev"
+
+// legacyEventLeaseBatch bounds one repair round. Each repaired row becomes a sweep
+// deletion, and each deletion is a Deleted event every watcher sees — so this is a
+// watch-traffic budget, not a SQL one, and it is deliberately far smaller than
+// compactionBatchSize.
+const legacyEventLeaseBatch = 200
+
+// repairLegacyEventLeases gives a deadline to Event objects that were written without one,
+// so the ordinary sweep can retire them.
+//
+// THE DEFECT: expiry is driven by lease_expires_at, and sweepExpiredObjects selects
+// `WHERE lease_expires_at IS NOT NULL`. A NULL lease is not "expired long ago", it is "no
+// deadline exists" — so an object written before the TTL was being persisted is IMMORTAL BY
+// CONSTRUCTION, and no amount of sweeping can ever reach it. MEASURED on inventx's sqlite
+// KAS: 5,766 Kubernetes Event objects had lease_expires_at IS NULL (create revisions 462 to
+// 814,560 — the cluster's first three weeks, predating the lease-writing binary), still
+// served by the Events API 88 days on, while every Event written since expired on time.
+// Same defect, same repair, as pgstore's (87ebb454): backfill a deadline rather than delete
+// rows, so retirement goes through the ordinary sweep — a CAS-conditioned delete emitting a
+// real Deleted event — instead of rows vanishing underneath live watchers. Pinned to a
+// high-water create_revision captured on first run, so an operator deliberately running
+// --event-ttl=0 is out of its reach forever, and a permanent no-op once the leaked
+// population is gone.
+func (d *DB) repairLegacyEventLeases(ctx context.Context) {
+	var hw uint64
+	err := d.write.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, legacyEventLeaseKey).Scan(&hw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// First run: pin the population NOW, before any further writes can join it.
+		if err := d.write.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(create_revision), 0) FROM objects
+			  WHERE key LIKE '/events/%' AND lease_expires_at IS NULL`).Scan(&hw); err != nil {
+			return
+		}
+		if _, err := d.write.ExecContext(ctx,
+			`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`,
+			legacyEventLeaseKey, hw); err != nil {
+			d.emit(Event{Kind: EventError, Op: "legacy-lease-repair", Err: err})
+			return
+		}
+		if hw > 0 {
+			klog.Warningf("sqlstore: %d legacy Event object(s) were stored without a lease and "+
+				"cannot expire; giving them a deadline up to revision %d so the sweep can retire "+
+				"them (deleted through the events log, %d per round)",
+				d.countLegacyEventLeases(ctx, hw), hw, legacyEventLeaseBatch)
+		}
+	case err != nil:
+		return
+	}
+	if hw == 0 {
+		return // nothing to do, ever
+	}
+
+	// One second in the past: the sweep's predicate is strictly `< now`, and the sweep runs
+	// microseconds after this on the same tick — a deadline of exactly `now` would land on
+	// the same wall-clock second and wait a whole tick for nothing.
+	res, err := d.write.ExecContext(ctx,
+		`UPDATE objects SET lease_expires_at = ?
+		  WHERE key IN (SELECT key FROM objects
+		                WHERE key LIKE '/events/%' AND lease_expires_at IS NULL
+		                  AND create_revision <= ?
+		                LIMIT ?)`,
+		time.Now().Unix()-1, hw, legacyEventLeaseBatch)
+	if err != nil {
+		d.emit(Event{Kind: EventError, Op: "legacy-lease-repair", Err: err})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// Done: park the watermark at 0 so this is a single meta read from here on.
+		if _, err := d.write.ExecContext(ctx,
+			`UPDATE meta SET value = 0 WHERE key = ?`, legacyEventLeaseKey); err != nil {
+			d.emit(Event{Kind: EventError, Op: "legacy-lease-repair", Err: err})
+			return
+		}
+		klog.Infof("sqlstore: legacy Event lease repair complete; no unexpirable Event objects remain")
+	}
+}
+
+// countLegacyEventLeases is for the one-time log line above: reporting "5,766 objects" is
+// what makes the warning actionable, and a count nobody reads is worth one query once.
+func (d *DB) countLegacyEventLeases(ctx context.Context, hw uint64) int64 {
+	var n int64
+	_ = d.write.QueryRowContext(ctx,
+		`SELECT count(*) FROM objects
+		  WHERE key LIKE '/events/%' AND lease_expires_at IS NULL AND create_revision <= ?`,
+		hw).Scan(&n)
+	return n
 }
 
 // ensureAutoVacuum makes sure the database is in auto_vacuum=incremental mode so
