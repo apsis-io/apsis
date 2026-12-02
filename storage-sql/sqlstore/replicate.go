@@ -5,14 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/benbjohnson/litestream"
 	lsfile "github.com/benbjohnson/litestream/file"
+	"github.com/superfly/ltx"
 )
 
 // isEmptyReplica reports whether a restore error means the replica simply has
@@ -40,12 +44,46 @@ type replicator struct {
 	path  string
 }
 
+// dirSyncReplicaClient wraps Litestream's local file.ReplicaClient so every
+// committed LTX rename (`.ltx.tmp` -> `.ltx`) is followed by an fsync of the
+// parent directory. Upstream file.ReplicaClient fsyncs the temp file before
+// rename but never fsyncs the parent directory, which on Btrfs/XFS/ext4 lets
+// an unclean power loss drop an earlier rename while committing later ones
+// (leaving a middle `.ltx.tmp` hole that bricks restore-on-boot).
+type dirSyncReplicaClient struct {
+	*lsfile.ReplicaClient
+}
+
+func (c *dirSyncReplicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	info, err := c.ReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	if err != nil {
+		return nil, err
+	}
+	if err := syncDir(filepath.Dir(c.LTXFilePath(level, minTXID, maxTXID))); err != nil {
+		return nil, fmt.Errorf("sqlstore: fsync replica ltx dir: %w", err)
+	}
+	return info, nil
+}
+
+func syncDir(dir string) error {
+	df, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := df.Sync()
+	closeErr := df.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 // fileReplicaClient builds a Litestream file replica client from a
 // file://<path> URL. Only local-file replicas are supported, deliberately: it
 // keeps the dependency surface to litestream + litestream/file and avoids the
 // AWS SDK that the s3 replica client would pull in. (An off-box replica is a
 // future option; it's a client swap, not a design change.)
-func fileReplicaClient(rawURL string) (*lsfile.ReplicaClient, error) {
+func fileReplicaClient(rawURL string) (*dirSyncReplicaClient, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("sqlstore: invalid replica URL %q: %w", rawURL, err)
@@ -58,7 +96,7 @@ func fileReplicaClient(rawURL string) (*lsfile.ReplicaClient, error) {
 	if u.Host != "" {
 		p = u.Host + u.Path
 	}
-	return lsfile.NewReplicaClient(p), nil
+	return &dirSyncReplicaClient{ReplicaClient: lsfile.NewReplicaClient(p)}, nil
 }
 
 // restoreIfMissing restores dbPath from the replica when the primary is absent
@@ -98,6 +136,9 @@ func restoreIfMissing(ctx context.Context, dbPath, rawURL string, logger *slog.L
 	client, err := fileReplicaClient(rawURL)
 	if err != nil {
 		return false, err
+	}
+	if _, _, healErr := healOrphanedLTXTempFiles(client.Path(), logger); healErr != nil {
+		return false, fmt.Errorf("sqlstore: heal orphaned ltx.tmp files: %w", healErr)
 	}
 	lsdb := litestream.NewDB(dbPath)
 	if logger != nil {
@@ -139,6 +180,114 @@ func restoreIfMissing(ctx context.Context, dbPath, rawURL string, logger *slog.L
 		return false, fmt.Errorf("sqlstore: moving restored database into place: %w", err)
 	}
 	return true, nil
+}
+
+// healOrphanedLTXTempFiles scans replicaDir for Litestream `*.ltx.tmp` staging
+// files left behind by an unclean power loss. Litestream's file.ReplicaClient
+// writes `.ltx.tmp`, calls f.Sync(), and renames `.ltx.tmp` -> `.ltx`, but
+// does not fsync the parent directory afterward. On a sudden power loss after
+// f.Sync() the complete, CRC-valid `.ltx.tmp` can survive un-renamed while
+// subsequent `.ltx` files are committed — leaving a TXID gap that bricks
+// rep.Restore with "non-contiguous ltx files" (IX 2026-12-02 incident).
+//
+// For each `*.ltx.tmp` whose stripped name parses as a valid LTX TXID range:
+//   - If the final `.ltx` already exists and verifies cleanly, the duplicate
+//     `.ltx.tmp` is removed.
+//   - Otherwise, the `.ltx.tmp` is verified end-to-end with ltx.Decoder.Verify()
+//     (header, page checksums, and trailer CRC64) AND checked that its header
+//     MinTXID/MaxTXID matches the filename.
+//   - Valid files are promoted atomically via os.Rename (preserving header
+//     ModTime) and their parent directory is fsynced.
+//   - Corrupt, truncated, or header-mismatched files are NEVER promoted; they
+//     are moved aside to `<path>.corrupt-<unix>` for forensics.
+func healOrphanedLTXTempFiles(replicaDir string, logger *slog.Logger) (promoted, quarantined int, err error) {
+	if _, statErr := os.Stat(replicaDir); errors.Is(statErr, os.ErrNotExist) {
+		return 0, 0, nil
+	} else if statErr != nil {
+		return 0, 0, statErr
+	}
+
+	syncedDirs := map[string]struct{}{}
+	walkErr := filepath.WalkDir(replicaDir, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".ltx.tmp") {
+			return nil
+		}
+		finalName := strings.TrimSuffix(d.Name(), ".tmp")
+		minTXID, maxTXID, perr := ltx.ParseFilename(finalName)
+		if perr != nil {
+			return nil // not a Litestream LTX temp file
+		}
+
+		finalPath := filepath.Join(filepath.Dir(path), finalName)
+		if _, statErr := os.Stat(finalPath); statErr == nil {
+			// Final .ltx already exists; remove stale .tmp only if final verifies.
+			if _, verr := verifyLTXFile(finalPath, minTXID, maxTXID); verr == nil {
+				_ = os.Remove(path)
+				syncedDirs[filepath.Dir(path)] = struct{}{}
+				return nil
+			}
+		}
+
+		hdr, verr := verifyLTXFile(path, minTXID, maxTXID)
+		if verr != nil {
+			quarantinePath := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+			if rerr := os.Rename(path, quarantinePath); rerr != nil {
+				return fmt.Errorf("quarantine corrupt %s: %w", path, rerr)
+			}
+			syncedDirs[filepath.Dir(path)] = struct{}{}
+			quarantined++
+			if logger != nil {
+				logger.Warn("sqlstore: quarantined corrupt orphaned .ltx.tmp file",
+					"path", path, "quarantined", quarantinePath, "error", verr)
+			}
+			return nil
+		}
+
+		if rerr := os.Rename(path, finalPath); rerr != nil {
+			return fmt.Errorf("promote %s -> %s: %w", path, finalPath, rerr)
+		}
+		if hdr.Timestamp > 0 {
+			ts := time.UnixMilli(hdr.Timestamp).UTC()
+			_ = os.Chtimes(finalPath, ts, ts)
+		}
+		syncedDirs[filepath.Dir(path)] = struct{}{}
+		promoted++
+		if logger != nil {
+			logger.Warn("sqlstore: promoted CRC-verified orphaned .ltx.tmp file after unclean shutdown",
+				"file", finalPath, "minTXID", minTXID.String(), "maxTXID", maxTXID.String())
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return promoted, quarantined, walkErr
+	}
+
+	for dir := range syncedDirs {
+		_ = syncDir(dir)
+	}
+	return promoted, quarantined, nil
+}
+
+func verifyLTXFile(path string, wantMin, wantMax ltx.TXID) (ltx.Header, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return ltx.Header{}, err
+	}
+	defer f.Close()
+
+	dec := ltx.NewDecoder(f)
+	if err := dec.Verify(); err != nil {
+		return ltx.Header{}, err
+	}
+	hdr := dec.Header()
+	if hdr.MinTXID != wantMin || hdr.MaxTXID != wantMax {
+		return ltx.Header{}, fmt.Errorf("ltx header txid range %s-%s does not match filename %s-%s",
+			hdr.MinTXID, hdr.MaxTXID, wantMin, wantMax)
+	}
+	return hdr, nil
 }
 
 // quickCheck runs PRAGMA quick_check(1) against the database file and returns
