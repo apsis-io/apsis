@@ -50,10 +50,19 @@ if [ -z "$KUBE_MINOR" ]; then
 	exit 1
 fi
 
-# .0 rather than the exact patch: upstream's constant carries only major.minor, and
-# a fork built from a release branch mid-cycle has no honest patch number anyway.
-# What matters to every consumer of this string is the MINOR — that is what
-# kubeVersion floors, API availability and client compatibility are all keyed on.
-KUBE_BASE_VERSION="v${KUBE_MINOR}.0"
+# Derive the exact patch version when available (preferring a reachable upstream
+# v<minor>.<patch> git tag, then the top entry of CHANGELOG/CHANGELOG-<minor>.md
+# so shallow --depth 1 CI checkouts still stamp the true patch release like
+# v1.37.3 instead of v1.37.0), falling back to v<minor>.0.
+KUBE_BASE_VERSION=""
+if command -v git >/dev/null 2>&1; then
+	KUBE_BASE_VERSION="$(git -C "$KUBE_VERSION_TREE" describe --tags --match "v${KUBE_MINOR}.[0-9]*" --exclude "*-*" --abbrev=0 2>/dev/null || true)"
+fi
+if [ -z "$KUBE_BASE_VERSION" ] && [ -r "$KUBE_VERSION_TREE/CHANGELOG/CHANGELOG-${KUBE_MINOR}.md" ]; then
+	KUBE_BASE_VERSION="$(sed -n "s/^- \[\(v${KUBE_MINOR}\.[0-9][0-9]*\)\].*/\1/p" "$KUBE_VERSION_TREE/CHANGELOG/CHANGELOG-${KUBE_MINOR}.md" | head -1)"
+fi
+if [ -z "$KUBE_BASE_VERSION" ]; then
+	KUBE_BASE_VERSION="v${KUBE_MINOR}.0"
+fi
 
 export KUBE_MINOR KUBE_BASE_VERSION

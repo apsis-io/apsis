@@ -102,6 +102,15 @@ jobs:
             go.sum
             storage-sql/go.sum
 
+      - name: Restore Go build cache (${{ matrix.image.name }} / ${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.image.name }}-${{ hashFiles('go.sum', 'storage-sql/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.image.name }}-${{ hashFiles('go.sum', 'storage-sql/go.sum') }}-
+            go-build-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.image.name }}-
+
       - name: Build native ${{ matrix.arch }} binary
         shell: bash
         env:
@@ -114,8 +123,12 @@ jobs:
           set -euo pipefail
           LDFLAGS="all=$(bash -c 'export KUBE_GIT_VERSION="'"${KUBE_BASE_VERSION}+${META}"'" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')"
           mkdir -p dist-ctx
+          build_args=()
+          if [[ -n "$BUILD_TAGS" ]]; then
+            read -r -a build_args <<< "$BUILD_TAGS"
+          fi
           GOWORK=off CGO_ENABLED=0 \
-            go build -mod=mod ${BUILD_TAGS} -ldflags="$LDFLAGS" -o "dist-ctx/${BIN_NAME}" "$PKG"
+            go build -mod=mod "${build_args[@]}" -ldflags="$LDFLAGS" -o "dist-ctx/${BIN_NAME}" "$PKG"
           file -b "dist-ctx/${BIN_NAME}"
 
           cat > dist-ctx/Containerfile <<EOF
@@ -134,6 +147,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: local/${{ matrix.image.name }}:verify
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.arch }}
 
       - name: Native smoke-verify --version on ${{ matrix.arch }}
         shell: bash
@@ -143,20 +157,33 @@ jobs:
           VERSION_ARGS: ${{ matrix.image.version_args }}
         run: |
           set -euo pipefail
-          got="$(docker run --rm "local/${BIN_NAME}:verify" ${VERSION_ARGS} --version 2>&1)"
+          ver_args=()
+          if [[ -n "$VERSION_ARGS" ]]; then
+            read -r -a ver_args <<< "$VERSION_ARGS"
+          fi
+          got="$(docker run --rm "local/${BIN_NAME}:verify" "${ver_args[@]}" --version 2>&1)"
           echo "version output: $got"
           if [[ "$got" != *"$WANT"* ]]; then
             echo "FAIL: expected version containing '$WANT', got: $got" >&2
             exit 1
           fi
 
-      - name: Log in to GHCR
+      - name: Log in to GHCR (with retry)
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if printf '%s' "$GHCR_TOKEN" | docker login "${REGISTRY}" -u "$GHCR_USER" --password-stdin; then
+              exit 0
+            fi
+            echo "docker login attempt ${attempt} failed; retrying in $((attempt * 3))s..." >&2
+            sleep $((attempt * 3))
+          done
+          exit 1
 
       - id: push
         name: Push linux/${{ matrix.arch }} image by digest
@@ -167,6 +194,8 @@ jobs:
           file: dist-ctx/Containerfile
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -214,6 +243,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           load: true
           tags: local/kube-postgres-patroni:verify
+          cache-from: type=gha,scope=patroni-${{ matrix.arch }}
 
       - name: Native smoke-verify Patroni, pysyncobj, psycopg2, and Postgres on ${{ matrix.arch }}
         shell: bash
@@ -226,13 +256,22 @@ jobs:
           pg="$(docker run --rm --entrypoint /usr/lib/postgresql/18/bin/postgres local/kube-postgres-patroni:verify --version 2>&1)"
           echo "postgres: $pg"
 
-      - name: Log in to GHCR
+      - name: Log in to GHCR (with retry)
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if printf '%s' "$GHCR_TOKEN" | docker login "${REGISTRY}" -u "$GHCR_USER" --password-stdin; then
+              exit 0
+            fi
+            echo "docker login attempt ${attempt} failed; retrying in $((attempt * 3))s..." >&2
+            sleep $((attempt * 3))
+          done
+          exit 1
 
       - id: push
         name: Push linux/${{ matrix.arch }} Patroni image by digest
@@ -243,6 +282,8 @@ jobs:
           file: storage-sql/patroni/Containerfile
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/kube-postgres-patroni,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=patroni-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=patroni-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -275,11 +316,21 @@ jobs:
           path: digests
           merge-multiple: true
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to GHCR (with retry)
+        shell: bash
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if printf '%s' "$GHCR_TOKEN" | docker login "${REGISTRY}" -u "$GHCR_USER" --password-stdin; then
+              exit 0
+            fi
+            echo "docker login attempt ${attempt} failed; retrying in $((attempt * 3))s..." >&2
+            sleep $((attempt * 3))
+          done
+          exit 1
 
       - uses: docker/setup-buildx-action@v3
 
@@ -337,6 +388,15 @@ jobs:
           cache: true
           cache-dependency-path: storage-sql/go.sum
 
+      - name: Restore Go build cache (cli-tools / ${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ matrix.arch }}-cli-${{ hashFiles('storage-sql/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ matrix.arch }}-cli-${{ hashFiles('storage-sql/go.sum') }}-
+            go-build-${{ runner.os }}-${{ matrix.arch }}-cli-
+
       - name: Build native ${{ matrix.arch }} migration and repair CLIs
         shell: bash
         run: |
@@ -348,7 +408,7 @@ jobs:
               go build -o "../dist-cli/${util}-linux-${{ matrix.arch }}" "./cmd/${util}"
           done
           cd ../dist-cli
-          sha256sum * > "SHA256SUMS-${{ matrix.arch }}"
+          sha256sum ./* > "SHA256SUMS-${{ matrix.arch }}"
           ls -lh
 
       - uses: actions/upload-artifact@v4
