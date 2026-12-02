@@ -27,7 +27,7 @@ env:
 
 jobs:
   version:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       kube_base_version: ${{ steps.ver.outputs.kube_base_version }}
       short_sha: ${{ steps.ver.outputs.short_sha }}
@@ -46,11 +46,14 @@ jobs:
 
   server-images:
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        arch:
+          - amd64
+          - arm64
+        image:
           - name: kube-apiserver-sqlite
             pkg: ./cmd/kube-apiserver-sqlite
             meta: sqlstore
@@ -81,6 +84,11 @@ jobs:
             meta: sqlstore
             build_tags: ""
             version_args: ""
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -94,52 +102,45 @@ jobs:
             go.sum
             storage-sql/go.sum
 
-      - name: Cross-compile linux/amd64 and linux/arm64 binaries
+      - name: Build native ${{ matrix.arch }} binary
         shell: bash
         env:
           KUBE_BASE_VERSION: ${{ needs.version.outputs.kube_base_version }}
-          META: ${{ matrix.meta }}
-          PKG: ${{ matrix.pkg }}
-          BUILD_TAGS: ${{ matrix.build_tags }}
-          BIN_NAME: ${{ matrix.name }}
+          META: ${{ matrix.image.meta }}
+          PKG: ${{ matrix.image.pkg }}
+          BUILD_TAGS: ${{ matrix.image.build_tags }}
+          BIN_NAME: ${{ matrix.image.name }}
         run: |
           set -euo pipefail
           LDFLAGS="all=$(bash -c 'export KUBE_GIT_VERSION="'"${KUBE_BASE_VERSION}+${META}"'" KUBE_GIT_TREE_STATE=clean; source hack/lib/init.sh >/dev/null 2>&1; kube::version::ldflags')"
           mkdir -p dist-ctx
-          for arch in amd64 arm64; do
-            echo "::group::go build ${BIN_NAME} (${arch})"
-            GOWORK=off GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
-              go build -mod=mod ${BUILD_TAGS} -ldflags="$LDFLAGS" -o "dist-ctx/bin-${arch}" "$PKG"
-            echo "::endgroup::"
-          done
-
-          file -b dist-ctx/bin-amd64 | grep -q "x86-64"
-          file -b dist-ctx/bin-arm64 | grep -q "ARM aarch64"
+          GOWORK=off CGO_ENABLED=0 \
+            go build -mod=mod ${BUILD_TAGS} -ldflags="$LDFLAGS" -o "dist-ctx/${BIN_NAME}" "$PKG"
+          file -b "dist-ctx/${BIN_NAME}"
 
           cat > dist-ctx/Containerfile <<EOF
           FROM ${BASE_IMAGE}
-          ARG TARGETARCH
-          COPY bin-\${TARGETARCH} /usr/local/bin/${BIN_NAME}
+          COPY ${BIN_NAME} /usr/local/bin/${BIN_NAME}
           ENTRYPOINT ["/usr/local/bin/${BIN_NAME}"]
           EOF
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: Build and smoke-verify linux/amd64 image
+      - name: Build local linux/${{ matrix.arch }} image for smoke check
         uses: docker/build-push-action@v6
         with:
           context: dist-ctx
           file: dist-ctx/Containerfile
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           load: true
-          tags: local/${{ matrix.name }}:verify
+          tags: local/${{ matrix.image.name }}:verify
 
-      - name: Verify runtime --version output
+      - name: Native smoke-verify --version on ${{ matrix.arch }}
         shell: bash
         env:
-          WANT: "${{ needs.version.outputs.kube_base_version }}+${{ matrix.meta }}"
-          BIN_NAME: ${{ matrix.name }}
-          VERSION_ARGS: ${{ matrix.version_args }}
+          WANT: "${{ needs.version.outputs.kube_base_version }}+${{ matrix.image.meta }}"
+          BIN_NAME: ${{ matrix.image.name }}
+          VERSION_ARGS: ${{ matrix.image.version_args }}
         run: |
           set -euo pipefail
           got="$(docker run --rm "local/${BIN_NAME}:verify" ${VERSION_ARGS} --version 2>&1)"
@@ -157,67 +158,64 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - id: tags
-        name: Compute image tags
-        shell: bash
-        env:
-          OWNER: ${{ github.repository_owner }}
-          NAME: ${{ matrix.name }}
-          BASE: ${{ needs.version.outputs.kube_base_version }}
-          META: ${{ matrix.meta }}
-          SHORT_SHA: ${{ needs.version.outputs.short_sha }}
-        run: |
-          set -euo pipefail
-          owner_lc="${OWNER,,}"
-          repo="${REGISTRY}/${owner_lc}/${NAME}"
-          {
-            echo "tags<<EOF"
-            echo "${repo}:${BASE}-${META}"
-            echo "${repo}:${BASE}-${META}-sha-${SHORT_SHA}"
-            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-              echo "${repo}:${GITHUB_REF_NAME}"
-            elif [[ "${GITHUB_REF_NAME}" == "apsis" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
-              echo "${repo}:latest"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and push multi-arch OCI image
+      - id: push
+        name: Push linux/${{ matrix.arch }} image by digest
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: dist-ctx
           file: dist-ctx/Containerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image.name }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.version.outputs.kube_base_version }}+${{ matrix.meta }}
+            org.opencontainers.image.version=${{ needs.version.outputs.kube_base_version }}+${{ matrix.image.meta }}
             org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Record digest for manifest merge
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          mkdir -p digests/${{ matrix.image.name }}
+          echo "${{ steps.push.outputs.digest }}" > "digests/${{ matrix.image.name }}/${{ matrix.arch }}.digest"
+          echo "${{ matrix.image.meta }}" > "digests/${{ matrix.image.name }}/meta"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.image.name }}-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
 
   patroni-image:
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
-      - name: Build and smoke-verify linux/amd64 Patroni image
+      - name: Build local linux/${{ matrix.arch }} Patroni image
         uses: docker/build-push-action@v6
         with:
           context: storage-sql/patroni
           file: storage-sql/patroni/Containerfile
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           load: true
           tags: local/kube-postgres-patroni:verify
 
-      - name: Verify Patroni, pysyncobj, psycopg2, and Postgres
+      - name: Native smoke-verify Patroni, pysyncobj, psycopg2, and Postgres on ${{ matrix.arch }}
         shell: bash
         run: |
           set -euo pipefail
@@ -236,8 +234,56 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - id: tags
-        name: Compute Patroni image tags
+      - id: push
+        name: Push linux/${{ matrix.arch }} Patroni image by digest
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: storage-sql/patroni
+          file: storage-sql/patroni/Containerfile
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository_owner }}/kube-postgres-patroni,push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.kube_base_version }}+patroni
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Record digest for manifest merge
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          mkdir -p digests/kube-postgres-patroni
+          echo "${{ steps.push.outputs.digest }}" > "digests/kube-postgres-patroni/${{ matrix.arch }}.digest"
+          echo "patroni" > "digests/kube-postgres-patroni/meta"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-kube-postgres-patroni-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
+
+  merge-manifests:
+    if: github.event_name != 'pull_request'
+    needs: [version, server-images, patroni-image]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Publish multi-arch OCI manifest lists
         shell: bash
         env:
           OWNER: ${{ github.repository_owner }}
@@ -246,37 +292,40 @@ jobs:
         run: |
           set -euo pipefail
           owner_lc="${OWNER,,}"
-          repo="${REGISTRY}/${owner_lc}/kube-postgres-patroni"
-          {
-            echo "tags<<EOF"
-            echo "${repo}:${BASE}-patroni"
-            echo "${repo}:${BASE}-patroni-sha-${SHORT_SHA}"
-            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-              echo "${repo}:${GITHUB_REF_NAME}"
-            elif [[ "${GITHUB_REF_NAME}" == "apsis" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
-              echo "${repo}:latest"
-            fi
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          for dir in digests/*/; do
+            name="$(basename "$dir")"
+            meta="$(cat "$dir/meta")"
+            amd64_digest="$(cat "$dir/amd64.digest")"
+            arm64_digest="$(cat "$dir/arm64.digest")"
+            repo="${REGISTRY}/${owner_lc}/${name}"
 
-      - name: Build and push multi-arch Patroni OCI image
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: storage-sql/patroni
-          file: storage-sql/patroni/Containerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.version.outputs.kube_base_version }}+patroni
-            org.opencontainers.image.licenses=Apache-2.0
+            tag_args=(
+              -t "${repo}:${BASE}-${meta}"
+              -t "${repo}:${BASE}-${meta}-sha-${SHORT_SHA}"
+            )
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              tag_args+=(-t "${repo}:${GITHUB_REF_NAME}")
+            elif [[ "${GITHUB_REF_NAME}" == "apsis" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
+              tag_args+=(-t "${repo}:latest")
+            fi
+
+            echo "Creating multi-arch manifest for ${repo} (${meta}): amd64=${amd64_digest} arm64=${arm64_digest}"
+            docker buildx imagetools create "${tag_args[@]}" \
+              "${repo}@${amd64_digest}" \
+              "${repo}@${arm64_digest}"
+          done
 
   cli-tools:
     needs: version
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -288,24 +337,22 @@ jobs:
           cache: true
           cache-dependency-path: storage-sql/go.sum
 
-      - name: Build migration and repair CLIs (amd64 & arm64)
+      - name: Build native ${{ matrix.arch }} migration and repair CLIs
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-cli
           cd storage-sql
-          for arch in amd64 arm64; do
-            for util in pgstore-migrate t4store-migrate t4store-rollback storage-repair-bases; do
-              GOWORK=off GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
-                go build -o "../dist-cli/${util}-linux-${arch}" "./cmd/${util}"
-            done
+          for util in pgstore-migrate t4store-migrate t4store-rollback storage-repair-bases; do
+            GOWORK=off CGO_ENABLED=0 \
+              go build -o "../dist-cli/${util}-linux-${{ matrix.arch }}" "./cmd/${util}"
           done
           cd ../dist-cli
-          sha256sum * > SHA256SUMS
+          sha256sum * > "SHA256SUMS-${{ matrix.arch }}"
           ls -lh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: apsis-cli-tools-${{ needs.version.outputs.kube_base_version }}-${{ needs.version.outputs.short_sha }}
+          name: apsis-cli-tools-${{ needs.version.outputs.kube_base_version }}-${{ needs.version.outputs.short_sha }}-${{ matrix.arch }}
           path: dist-cli/
           retention-days: 30
