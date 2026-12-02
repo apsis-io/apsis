@@ -3,13 +3,13 @@ name: Build and Publish Images
 on:
   push:
     branches:
-      - master
+      - apsis
       - "apsis-*"
     tags:
       - "v*"
   pull_request:
     branches:
-      - master
+      - apsis
       - "apsis-*"
   workflow_dispatch:
 
@@ -176,7 +176,7 @@ jobs:
             echo "${repo}:${BASE}-${META}-sha-${SHORT_SHA}"
             if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
               echo "${repo}:${GITHUB_REF_NAME}"
-            elif [[ "${GITHUB_REF_NAME}" == "master" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
+            elif [[ "${GITHUB_REF_NAME}" == "apsis" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
               echo "${repo}:latest"
             fi
             echo "EOF"
@@ -253,7 +253,7 @@ jobs:
             echo "${repo}:${BASE}-patroni-sha-${SHORT_SHA}"
             if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
               echo "${repo}:${GITHUB_REF_NAME}"
-            elif [[ "${GITHUB_REF_NAME}" == "master" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
+            elif [[ "${GITHUB_REF_NAME}" == "apsis" || "${GITHUB_REF_NAME}" == apsis-* ]]; then
               echo "${repo}:latest"
             fi
             echo "EOF"
