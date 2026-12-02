@@ -1,7 +1,7 @@
-//go:build !windows
+//go:build go1.27
 
 /*
-Copyright 2017 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -16,13 +16,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package files
+package server
 
-import (
-	"os/exec"
-)
+import "net/http"
 
-// CopyDir copies the content of a folder
-func CopyDir(src string, dst string) ([]byte, error) {
-	return exec.Command("cp", "-r", src, dst).CombinedOutput()
+// 1 MiB MaxHeaderBytes / 64 bytes per value (~16 for header and ~48 for value) bounds tiny-header floods
+// while allowing thousands of identity groups sent one per header line.
+const maxHeaderValueCount = 16384
+
+func setMaxHeaderValueCount(server *http.Server) {
+	server.MaxHeaderValueCount = maxHeaderValueCount
 }

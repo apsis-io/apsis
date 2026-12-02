@@ -24,6 +24,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	clientset "k8s.io/client-go/kubernetes"
 
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -94,6 +95,18 @@ func TestEventCompatibility(t *testing.T) {
 		return true, nil
 	})
 	if err != nil {
+		v1Events, _ := client.EventsV1().Events("").List(context.TODO(), metav1.ListOptions{})
+		if v1Events != nil {
+			for _, e := range v1Events.Items {
+				t.Logf("events.k8s.io/v1: name=%s reason=%s action=%s reportingController=%s", e.Name, e.Reason, e.Action, e.ReportingController)
+			}
+		}
+		coreEvents, _ := client.CoreV1().Events("").List(context.TODO(), metav1.ListOptions{})
+		if coreEvents != nil {
+			for _, e := range coreEvents.Items {
+				t.Logf("core/v1: name=%s reason=%s source.component=%s", e.Name, e.Reason, e.Source.Component)
+			}
+		}
 		t.Fatalf("unexpected err: %v", err)
 	}
 }
@@ -131,8 +144,12 @@ func TestEventSeries(t *testing.T) {
 	broadcaster.StartRecordingToSink(stopCh)
 	recorder.Eventf(regarding, related, v1.EventTypeNormal, "memoryPressure", "killed", "memory pressure")
 	recorder.Eventf(regarding, related, v1.EventTypeNormal, "memoryPressure", "killed", "memory pressure")
+	selector := fields.SelectorFromSet(fields.Set{
+		"regarding.name": testPod.Name,
+		"regarding.uid":  string(testPod.UID),
+	}).String()
 	err = wait.PollImmediate(100*time.Millisecond, 20*time.Second, func() (done bool, err error) {
-		events, err := client.EventsV1().Events("").List(context.TODO(), metav1.ListOptions{})
+		events, err := client.EventsV1().Events(testPod.Namespace).List(context.TODO(), metav1.ListOptions{FieldSelector: selector})
 		if err != nil {
 			return false, err
 		}

@@ -1,7 +1,7 @@
-//go:build windows
+//go:build !go1.27
 
 /*
-Copyright 2022 The Kubernetes Authors.
+Copyright The Kubernetes Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -16,15 +16,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package files
+package server
 
-import (
-	"os/exec"
-)
+import "net/http"
 
-// CopyDir copies the content of a folder
-func CopyDir(src string, dst string) ([]byte, error) {
-	// /E Copies directories and subdirectories, including empty ones.
-	// /H Copies hidden and system files also.
-	return exec.Command("xcopy", "/E", "/H", src, dst).CombinedOutput()
-}
+// Go versions before 1.27 do not limit the number of header values.
+func setMaxHeaderValueCount(*http.Server) {}
