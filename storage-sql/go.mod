@@ -1,6 +1,6 @@
 module github.com/apsis-io/apsis/storage-sql
 
-go 1.26.4
+go 1.27.4
 
 require (
 	github.com/benbjohnson/litestream v0.5.14

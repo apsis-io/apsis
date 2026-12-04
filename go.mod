@@ -6,9 +6,9 @@
 
 module k8s.io/kubernetes
 
-go 1.26.4
+go 1.27.4
 
-godebug default=go1.26
+godebug default=go1.27
 
 require (
 	bitbucket.org/bertimus9/systemstat v0.5.0

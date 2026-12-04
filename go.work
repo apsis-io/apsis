@@ -8,9 +8,9 @@
 // `go build` at the repo root compiled a stale copy of the most actively edited
 // code in the tree and reported success. Workspace members are not vendored.
 
-go 1.26.4
+go 1.27.4
 
-godebug default=go1.26
+godebug default=go1.27
 
 use (
 	.
